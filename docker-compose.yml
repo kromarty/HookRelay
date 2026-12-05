@@ -1,0 +1,37 @@
+# Local development dependencies for HookRelay.
+# Development only: passwords here are not secrets.
+# Stage 5 adds the `full` profile with Api, Worker and SampleReceiver.
+
+name: hookrelay
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: hookrelay
+      POSTGRES_PASSWORD: hookrelay_dev
+      POSTGRES_DB: hookrelay
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hookrelay -d hookrelay"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # OpenTelemetry collector + Prometheus + Tempo + Loki + Grafana in one container.
+  # Grafana: http://localhost:3000 (admin / admin). OTLP: gRPC 4317, HTTP 4318.
+  lgtm:
+    image: grafana/otel-lgtm:latest
+    ports:
+      - "3000:3000"
+      - "4317:4317"
+      - "4318:4318"
+    volumes:
+      - lgtmdata:/data
+
+volumes:
+  pgdata:
+  lgtmdata:

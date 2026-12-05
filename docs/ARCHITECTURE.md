@@ -1,0 +1,212 @@
+# Архитектура HookRelay
+
+Документ описывает *как* устроена система. Требования — в [TZ.md](TZ.md), контракты HTTP — в [API.md](API.md), обоснования решений — в [adr/](adr/).
+
+## 1. Общая схема
+
+```mermaid
+flowchart LR
+    P[Producer] -->|POST /v1/events| API[HookRelay.Api]
+    T[Tenant admin] -->|/v1/endpoints, /v1/deliveries| API
+    API -->|1 транзакция: event + deliveries| DB[(PostgreSQL)]
+    W1[Worker 1] -->|claim: SKIP LOCKED| DB
+    W2[Worker 2] -->|claim: SKIP LOCKED| DB
+    W1 -->|подписанный POST| R[Endpoints получателей]
+    W2 -->|подписанный POST| R
+    API -. OTLP .-> O[Grafana LGTM]
+    W1 -. OTLP .-> O
+    W2 -. OTLP .-> O
+```
+
+Ключевая идея: **PostgreSQL одновременно хранилище и очередь** (см. [ADR-0001](adr/0001-postgres-as-queue.md)). Отдельного брокера нет, поэтому приём события и постановка доставок атомарны (outbox без «двойной записи»).
+
+## 2. Структура решения
+
+```
+HookRelay.slnx
+src/
+  HookRelay.Verification/    подпись и проверка вебхуков (без зависимостей, кандидат в NuGet)
+  HookRelay.Core/            доменные сущности и чистая логика (backoff, сопоставление типов событий,
+                             правила валидации URL), абстракции, Options
+  HookRelay.Infrastructure/  EF Core (DbContext, конфигурации, миграции), claim-запрос, сервисы приложения,
+                             Data Protection, HTTP-отправитель, SSRF-защита
+  HookRelay.Api/             Minimal API: admin, /v1/*, health, OpenAPI
+  HookRelay.Worker/          Worker Service: диспетчер доставок, очистка (retention), probe для circuit breaker
+tools/
+  HookRelay.SampleReceiver/  демонстрационный получатель с проверкой подписи и режимом «хаоса»
+tests/
+  HookRelay.UnitTests/
+  HookRelay.IntegrationTests/  Testcontainers (PostgreSQL) + WebApplicationFactory
+loadtests/                   сценарии k6
+deploy/                      Grafana provisioning, Dockerfile'ы (этап 5)
+```
+
+**Правила зависимостей** (нарушать нельзя):
+
+- `Verification` ← `Core` ← `Infrastructure` ← `Api`, `Worker`.
+- `Core` не ссылается на EF Core, ASP.NET Core и HTTP-стек.
+- `Api` и `Worker` не ссылаются друг на друга. Общая логика живёт в `Infrastructure`.
+- `SampleReceiver` ссылается только на `Verification`.
+- Слоёв «ради слоёв» нет: никаких репозиториев поверх `DbContext` без причины (см. [ADR-0003](adr/0003-solution-structure.md)).
+
+## 3. Модель данных
+
+Имена таблиц и колонок — `snake_case`. Идентификаторы — UUIDv7 (упорядочены по времени, поэтому сортировка по `id` = сортировка по времени создания). Время — `timestamptz`, всегда UTC.
+
+**tenants**: `id`, `name`, `created_at`.
+
+**api_keys**: `id`, `tenant_id`, `name`, `key_prefix` (первые 8 символов для отображения), `key_hash` (SHA-256, уникальный индекс), `created_at`, `last_used_at`, `revoked_at`.
+
+**endpoints**: `id`, `tenant_id`, `url`, `description`, `event_types text[]`, `secret_protected` (зашифровано Data Protection), `previous_secret_protected`, `previous_secret_expires_at`, `status` (`active` | `circuit_open` | `disabled`), `max_concurrency`, `consecutive_failures`, `circuit_open_until`, `circuit_trips`, `probe_locked_until`, `disabled_reason`, `created_at`, `updated_at`.
+
+**events**: `id`, `tenant_id`, `event_type`, `payload jsonb`, `idempotency_key` (nullable), `traceparent` (nullable), `created_at`.
+Уникальный частичный индекс: `(tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
+
+**deliveries**: `id`, `tenant_id`, `event_id`, `endpoint_id`, `status` (`pending` | `in_flight` | `succeeded` | `failed`), `attempt_count`, `next_attempt_at`, `locked_by`, `locked_until`, `last_status_code`, `last_error`, `replay_of` (nullable), `created_at`, `completed_at`.
+Индексы:
+- `ix_deliveries_due (next_attempt_at) WHERE status IN ('pending','in_flight')` — для claim;
+- `ix_deliveries_inflight_lease (locked_until) WHERE status = 'in_flight'` — для поиска просроченных lease;
+- `ix_deliveries_tenant_created (tenant_id, id DESC)` и `ix_deliveries_endpoint (endpoint_id, id DESC)` — для журнала.
+Планы запросов проверяются через `EXPLAIN (ANALYZE, BUFFERS)` на этапе 6.
+
+**delivery_attempts**: `id`, `delivery_id`, `attempt_no`, `started_at`, `duration_ms`, `status_code` (nullable), `error` (nullable), `response_snippet` (nullable, ≤ 1 KB).
+
+## 4. Жизненный цикл delivery
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: fan-out при приёме события
+    Pending --> InFlight: claim (lease)
+    InFlight --> Succeeded: ответ 2xx
+    InFlight --> Pending: ошибка, попытки остались (next_attempt_at = backoff)
+    InFlight --> Failed: ошибка, попытки исчерпаны
+    InFlight --> InFlight: lease истёк, delivery забрал другой воркер
+    Succeeded --> [*]
+    Failed --> [*]
+```
+
+`attempt_count` увеличивается **в момент claim**. Следствие: падение воркера после claim тоже «тратит» попытку; это осознанный компромисс — он защищает от бесконечного цикла на «ядовитой» доставке (poison).
+
+## 5. Приём события (Api)
+
+1. Аутентификация по API-ключу → `tenant_id`.
+2. Валидация (`eventType`, размер и форма `payload`).
+3. Транзакция: `INSERT events`; выбрать подходящие endpoint'ы (`tenant_id`, статус ≠ `disabled`, совпадение типа события — `EventTypeMatcher` в `Core`); `INSERT deliveries` пачкой с `next_attempt_at = now()`.
+4. Если сработал уникальный индекс идемпотентности (`SQLSTATE 23505`) — прочитать существующее событие и вернуть `200 OK` + `Idempotent-Replayed: true`. Никаких `500`.
+5. Ответ `202 Accepted`: `{ "eventId": "...", "deliveries": N }`.
+
+## 6. Диспетчер доставок (Worker)
+
+Конвейер внутри одного процесса:
+
+```
+Claimer loop ──► Channel<ClaimedDelivery> (bounded) ──► N sender-задач ──► ResultWriter
+```
+
+- **Claimer** периодически (и сразу, если канал почти пуст) забирает пачку deliveries SQL-запросом ниже. Брать новую пачку можно только когда в канале есть место (backpressure).
+- **Канал** ограничен: `capacity = ClaimBatchSize * 2`.
+- **Sender** (`SenderConcurrency` задач): ограничение параллелизма на endpoint (`SemaphoreSlim` на endpoint в пределах процесса), подпись, `HttpClient`, таймаут, чтение ограниченного фрагмента ответа.
+- **ResultWriter** в одной транзакции: обновляет delivery, добавляет запись в `delivery_attempts`, обновляет здоровье endpoint'а. Обновление delivery условное: `WHERE id = @id AND locked_by = @worker AND status = 'in_flight'`. Если затронуто 0 строк, значит lease потерян и delivery забрал другой воркер: результат отбрасывается, увеличивается метрика `hookrelay.lease.lost`.
+- **Lease не продлевается**: `LeaseSeconds` (60) заметно больше таймаута попытки (10) плюс запись результата. Простота важнее; ограничение описано в ADR-0001.
+
+### Claim-запрос
+
+```sql
+WITH due AS (
+    SELECT d.id
+    FROM deliveries d
+    JOIN endpoints e ON e.id = d.endpoint_id
+    WHERE (
+            (d.status = 'pending'   AND d.next_attempt_at <= now())
+         OR (d.status = 'in_flight' AND d.locked_until   <  now())
+          )
+      AND e.status = 'active'
+    ORDER BY d.next_attempt_at
+    LIMIT @batch
+    FOR UPDATE OF d SKIP LOCKED
+)
+UPDATE deliveries d
+SET status        = 'in_flight',
+    locked_by     = @worker_id,
+    locked_until  = now() + make_interval(secs => @lease_seconds),
+    attempt_count = d.attempt_count + 1
+FROM due
+WHERE d.id = due.id
+RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count;
+```
+
+Что здесь важно и что проверяет ревьюер:
+
+- скобки вокруг `OR` — без них фильтр `e.status` применяется неверно;
+- `FOR UPDATE OF d SKIP LOCKED` блокирует только строки `deliveries` и пропускает уже занятые другим воркером;
+- время берётся из БД (`now()`), а не с часов воркера, поэтому рассинхрон часов не ломает lease;
+- endpoint'ы в `circuit_open` и `disabled` в выборку не попадают (их deliveries ждут);
+- нужен тест: два воркера и 1000 deliveries, у каждой ровно одна попытка при всегда успешном получателе.
+
+## 7. Обработка результата попытки
+
+| Результат | Действие |
+|---|---|
+| `2xx` | `succeeded`, `completed_at = now()`, у endpoint `consecutive_failures = 0` |
+| `410 Gone` (S) | как ошибка + endpoint → `disabled` (`disabled_reason = 'gone'`) |
+| `429`/`503` + `Retry-After` (S) | ошибка; `next_attempt_at = max(backoff, Retry-After)`, но не больше cap |
+| Любая другая ошибка, таймаут, сеть, TLS, блокировка SSRF | ошибка; `consecutive_failures++` |
+| Ошибка и `attempt_count >= MaxAttempts` | `failed`, `completed_at = now()` |
+| Ошибка и попытки остались | `pending`, `next_attempt_at = now() + backoff(attempt_count)` |
+
+**Backoff:** `delay(n) = min(cap, base · factor^(n-1))`, затем умножается на случайный коэффициент из `[1 − jitter, 1 + jitter]`. Генератор случайных чисел и время — инъектируемые зависимости (`TimeProvider`, `Random`), чтобы логика покрывалась детерминированными unit-тестами.
+
+## 8. Circuit breaker
+
+Состояние хранится в БД (`endpoints`), поэтому общее для всех воркеров.
+
+- `consecutive_failures >= FailureThreshold` → `status = 'circuit_open'`, `circuit_open_until = now() + cooldown`, `circuit_trips++`. Cooldown удваивается с каждым срабатыванием до `MaxCooldownSeconds`.
+- Deliveries такого endpoint'а в claim не попадают.
+- **Half-open:** отдельный шаг воркера («probe») раз в несколько секунд ищет endpoint'ы в `circuit_open` с истёкшим `circuit_open_until`. Воркер атомарно захватывает probe (`UPDATE ... SET probe_locked_until = ... WHERE ... AND (probe_locked_until IS NULL OR probe_locked_until < now())`) и берёт ровно **одну** delivery этого endpoint'а. Успех → `active`, `consecutive_failures = 0`, `circuit_trips = 0`. Неуспех → снова `circuit_open` с увеличенным cooldown.
+- Подробное проектирование half-open фиксируется агентом в `ADR-0004` до начала реализации (этап 4) и согласуется с владельцем.
+
+## 9. Подпись
+
+Формат и заголовки — в [API.md](API.md). Логика — в `HookRelay.Verification` (`WebhookSigner`, `WebhookVerifier`): HMAC-SHA256, сравнение через `CryptographicOperations.FixedTimeEquals`, проверка допуска по времени, поддержка нескольких подписей при ротации секрета. Тестовые векторы фиксируются в unit-тестах.
+
+## 10. Защита от SSRF
+
+Два уровня:
+1. **При создании и изменении endpoint'а:** синтаксическая валидация URL и резолв DNS через абстракцию `IHostResolver` (подменяется в тестах).
+2. **При соединении:** `SocketsHttpHandler.ConnectCallback` резолвит имя, проверяет **каждый** IP по списку запрещённых диапазонов и подключается именно к проверенному IP. Это закрывает DNS rebinding, когда имя резолвится по-разному в момент проверки и в момент соединения.
+
+Запрещённые диапазоны: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `0.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/4`, IPv6: `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`, а также IPv4-mapped IPv6 (`::ffff:a.b.c.d`) — проверяется как соответствующий IPv4. Редиректы отключены (`AllowAutoRedirect = false`). Флаг `Delivery:AllowPrivateNetworks` выключает проверку только для разработки и тестов.
+
+## 11. Наблюдаемость
+
+Meter `HookRelay`, ActivitySource `HookRelay`. Метки с высокой кардинальностью (id tenant'а, URL) в метриках не используются.
+
+| Метрика | Тип | Метки |
+|---|---|---|
+| `hookrelay.events.ingested` | counter | `result` = `created`/`replayed` |
+| `hookrelay.deliveries.attempts` | counter | `outcome` = `success`/`http_error`/`timeout`/`network`/`blocked`, `status_class` |
+| `hookrelay.delivery.attempt.duration` | histogram (с) | `outcome` |
+| `hookrelay.delivery.lag` | histogram (с) | — (от `next_attempt_at` до claim) |
+| `hookrelay.deliveries.pending` | observable gauge | опрос БД раз в 10 с |
+| `hookrelay.deliveries.failed` | counter | — (dead-letter) |
+| `hookrelay.endpoints.circuit_opened` | counter | — |
+| `hookrelay.claim.batch_size` | histogram | — |
+| `hookrelay.lease.lost` | counter | — |
+
+Трейсы: спаны `ingest`, `claim`, `deliver`. `traceparent` запроса приёма сохраняется в `events.traceparent` и используется как link для спана доставки. Логи — Serilog (compact JSON в консоль), с `TraceId` и `SpanId`.
+
+Дашборд Grafana: глубина очереди, задержка доставки (p50/p95/p99), доля успешных попыток, ошибки по типам, число открытых circuit'ов, dead-letter. Хранится в `deploy/grafana/` и подключается provisioning'ом.
+
+## 12. Конфигурация и запуск
+
+- Options-классы с `ValidateDataAnnotations().ValidateOnStart()`; значения по умолчанию — [TZ.md, раздел 9](TZ.md).
+- Миграции применяет Api при старте, если `Database:AutoMigrate = true`. Worker при старте ждёт готовности схемы (повторные попытки подключения с задержкой).
+- `docker-compose.yml`: PostgreSQL и `grafana/otel-lgtm`. Профиль `full` (этап 5) добавляет Api, Worker и SampleReceiver.
+
+## 13. Известные ограничения (осознанные)
+
+1. Лимит параллелизма на endpoint действует в пределах процесса воркера, а не глобально.
+2. Нет гарантии порядка доставки: события одного endpoint'а могут прийти не в порядке отправки.
+3. Lease не продлевается: попытка не должна длиться дольше `LeaseSeconds` (гарантируется таймаутом).
+4. PostgreSQL как очередь рассчитан на сотни и тысячи доставок в секунду, не на десятки тысяч. При росте — вынос очереди в Kafka или RabbitMQ и партиционирование `deliveries` (раздел «что дальше» в README).
+5. Таблица `deliveries` растёт: retention чистит её батчами; партиционирование по времени — вариант развития.

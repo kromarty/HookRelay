@@ -1,0 +1,15 @@
+<Project>
+
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      Package versions are added here automatically by `dotnet add package`.
+      Keep the list alphabetical. Record every new package (version, license, reason) in docs/PROGRESS.md.
+    -->
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      # Until stage 0 creates HookRelay.slnx the steps below are skipped, so the first commits are not red.
+      - name: Restore
+        if: ${{ hashFiles('*.slnx') != '' }}
+        run: dotnet restore
+
+      - name: Build
+        if: ${{ hashFiles('*.slnx') != '' }}
+        run: dotnet build -c Release --no-restore
+
+      # Integration tests use Testcontainers; Docker is available on ubuntu-latest runners.
+      - name: Test
+        if: ${{ hashFiles('*.slnx') != '' }}
+        run: dotnet test -c Release --no-build
+
+      - name: Check vulnerable packages
+        if: ${{ hashFiles('*.slnx') != '' }}
+        run: |
+          dotnet list package --vulnerable --include-transitive 2>&1 | tee vulnerable.txt
+          if grep -q "has the following vulnerable packages" vulnerable.txt; then
+            echo "::warning::Vulnerable packages found. See the log of this step."
+          fi

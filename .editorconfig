@@ -59,3 +59,7 @@ dotnet_naming_style.begins_with_i.capitalization = pascal_case
 [**/Migrations/*.cs]
 generated_code = true
 dotnet_analyzer_diagnostic.severity = none
+
+# Test names intentionally use Method_Scenario_ExpectedResult with underscores (see AGENTS.md).
+[tests/**/*.cs]
+dotnet_diagnostic.CA1707.severity = none

@@ -16,7 +16,28 @@ A webhook delivery service built with .NET 10, ASP.NET Core and PostgreSQL. It a
 
 ## Quick start
 
-_To be completed in stage 5-6._
+Prerequisites: [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) and Docker (for PostgreSQL, Grafana LGTM, and integration tests).
+
+```powershell
+# 1. Start PostgreSQL and Grafana LGTM (OTLP + Tempo + Prometheus + Loki)
+docker compose up -d
+
+# 2. Restore, build, and run tests
+dotnet restore
+dotnet build -c Release
+dotnet test -c Release
+
+# 3. Run the API and Worker locally
+dotnet run --project src/HookRelay.Api
+dotnet run --project src/HookRelay.Worker
+```
+
+Useful local endpoints (Development):
+- API health checks: `GET /health/live`, `GET /health/ready`
+- OpenAPI & Scalar UI: `/openapi/v1.json`, `/scalar`
+- Grafana UI: `http://localhost:3000` (`admin` / `admin`)
+
+_Full containerized run (`docker compose --profile full`) and demo walkthrough will be completed in stages 5–6._
 
 ## Architecture
 

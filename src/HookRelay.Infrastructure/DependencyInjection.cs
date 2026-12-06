@@ -30,6 +30,7 @@ public static class DependencyInjection
         services.AddScoped<TenantService>();
         services.AddScoped<ApiKeyService>();
         services.AddScoped<EndpointService>();
+        services.AddScoped<EventService>();
 
         return services;
     }

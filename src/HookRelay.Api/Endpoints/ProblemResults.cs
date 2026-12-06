@@ -32,6 +32,20 @@ internal static class ProblemResults
             statusCode: StatusCodes.Status409Conflict,
             type: "https://tools.ietf.org/html/rfc9110#section-15.5.10");
 
+    public static IResult PayloadTooLarge(string detail) =>
+        Results.Problem(
+            title: "Payload Too Large",
+            detail: detail,
+            statusCode: StatusCodes.Status413PayloadTooLarge,
+            type: "https://tools.ietf.org/html/rfc9110#section-15.5.14");
+
+    public static IResult UnsupportedMediaType(string detail) =>
+        Results.Problem(
+            title: "Unsupported Media Type",
+            detail: detail,
+            statusCode: StatusCodes.Status415UnsupportedMediaType,
+            type: "https://tools.ietf.org/html/rfc9110#section-15.5.16");
+
     public static IResult ValidationError(IReadOnlyDictionary<string, string[]> errors) =>
         Results.ValidationProblem(
             errors: errors,

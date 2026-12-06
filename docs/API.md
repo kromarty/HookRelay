@@ -97,7 +97,43 @@
 ```
 `200 OK` + `Idempotent-Replayed: true` (повтор с тем же ключом): тот же JSON, что вернул первый запрос.
 
-Ограничения: `eventType` — `^[a-z0-9_.-]{1,100}$`; `payload` — JSON-объект до 256 KB; `Idempotency-Key` — до 255 символов.
+Ограничения: `eventType` — `^[a-z0-9_.-]{1,100}$`; `payload` — JSON-объект до 256 KB (без `\u0000` и непарных UTF-16 суррогатов; при превышении размера тела запроса или `payload` возвращается `413 Payload Too Large`); `Idempotency-Key` — до 255 символов.
+
+### `GET /v1/events`
+Фильтры: `eventType`, `from`, `to` (ISO 8601), `limit` (1..200, по умолчанию 50), `cursor`. Список возвращает краткие элементы без `payload`:
+```json
+{
+  "items": [
+    {
+      "id": "0194f2c8-…",
+      "eventType": "order.created",
+      "idempotencyKey": "order-1234-created",
+      "createdAt": "2026-11-30T12:00:00Z",
+      "deliveriesCount": 2
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+### `GET /v1/events/{id}`
+Полное событие (с `payload`) и агрегированная сводка по его deliveries:
+```json
+{
+  "id": "0194f2c8-…",
+  "eventType": "order.created",
+  "payload": { "orderId": 1234, "total": 99.90 },
+  "idempotencyKey": "order-1234-created",
+  "createdAt": "2026-11-30T12:00:00Z",
+  "deliveries": {
+    "total": 2,
+    "pending": 1,
+    "inFlight": 0,
+    "succeeded": 1,
+    "failed": 0
+  }
+}
+```
 
 | Метод | Путь | Описание |
 |---|---|---|

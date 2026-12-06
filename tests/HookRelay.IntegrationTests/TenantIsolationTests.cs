@@ -142,5 +142,69 @@ public sealed class TenantIsolationTests : IAsyncLifetime
             entry.ShouldNotContain("whsec_");
         }
     }
+
+    [Fact]
+    public async Task EventEndpoints_ForeignTenantResource_IsolatesEventsAndIdempotencyKeys()
+    {
+        using var clientA = _fixture.Factory.CreateClient();
+        using var clientB = _fixture.Factory.CreateClient();
+
+        var tenantA = await TestApiHelpers.CreateTenantAsync(clientA, "Tenant A");
+        var tenantB = await TestApiHelpers.CreateTenantAsync(clientB, "Tenant B");
+
+        clientA.AuthorizeWithBearer(tenantA.ApiKey.Secret);
+        clientB.AuthorizeWithBearer(tenantB.ApiKey.Secret);
+
+        using var epA = await clientA.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/hooks/tenant-a", "A all", ["*"], 8, true));
+        epA.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        using var epB = await clientB.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/hooks/tenant-b", "B all", ["*"], 8, true));
+        epB.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        const string sharedIdempotencyKey = "shared-key-001";
+
+        using var reqA = new HttpRequestMessage(HttpMethod.Post, "/v1/events")
+        {
+            Content = new StringContent(
+                """{"eventType":"order.created","payload":{"tenant":"A"}}""",
+                Encoding.UTF8,
+                "application/json")
+        };
+        reqA.Headers.Add("Idempotency-Key", sharedIdempotencyKey);
+        using var respA = await clientA.SendAsync(reqA);
+        respA.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var eventA = await respA.Content.ReadFromJsonAsync<IngestEventResponse>();
+        eventA.ShouldNotBeNull();
+        eventA.Deliveries.ShouldBe(1);
+
+        using var reqB = new HttpRequestMessage(HttpMethod.Post, "/v1/events")
+        {
+            Content = new StringContent(
+                """{"eventType":"order.created","payload":{"tenant":"B"}}""",
+                Encoding.UTF8,
+                "application/json")
+        };
+        reqB.Headers.Add("Idempotency-Key", sharedIdempotencyKey);
+        using var respB = await clientB.SendAsync(reqB);
+        respB.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var eventB = await respB.Content.ReadFromJsonAsync<IngestEventResponse>();
+        eventB.ShouldNotBeNull();
+        eventB.EventId.ShouldNotBe(eventA.EventId);
+        eventB.Deliveries.ShouldBe(1);
+
+        using var getForeign = await clientB.GetAsync(new Uri($"/v1/events/{eventA.EventId}", UriKind.Relative));
+        getForeign.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        getForeign.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+
+        using var listB = await clientB.GetAsync(new Uri("/v1/events", UriKind.Relative));
+        listB.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var pageB = await listB.Content.ReadFromJsonAsync<PagedResponse<EventSummaryResponse>>();
+        pageB!.Items.ShouldNotContain(e => e.Id == eventA.EventId);
+        pageB.Items.ShouldContain(e => e.Id == eventB.EventId);
+    }
 }
 

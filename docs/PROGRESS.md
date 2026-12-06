@@ -4,9 +4,9 @@
 
 ## Текущее состояние
 
-- Текущий этап: **1. Домен, tenant'ы, endpoint'ы — завершён** (следующий: **2. Приём событий**)
+- Текущий этап: **2. Приём событий — завершён** (следующий: **3. Диспетчер (MVP)**)
 - Последнее обновление: 2026-12-06
-- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release` — 115 unit + 84 integration пройдены (199/199)
+- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release` — 143 unit + 101 integration пройдены (244/244)
 
 ## Статус этапов
 
@@ -14,7 +14,7 @@
 |---|---|---|---|
 | 0. Каркас | завершён | 2026-12-05 | Каркас, хосты, ревью + фиксы, тесты (33/33), Grafana OTLP, CI #3 (`643f94c`) зелёный |
 | 1. Домен, tenant'ы, endpoint'ы | завершён | 2026-12-06 | Схема БД + миграция `Initial`, `X-Admin-Key`, API-ключи, CRUD endpoint'ов + Data Protection, SSRF, ревью + фиксы, тесты (199/199) |
-| 2. Приём событий | не начат | | |
+| 2. Приём событий | завершён | 2026-12-06 | `POST /v1/events` (идемпотентность `23505`, fan-out + `FOR SHARE`, `413`), `GET /v1/events` и `GET /v1/events/{id}`, `traceparent`, ревью + фиксы, тесты (244/244) |
 | 3. Диспетчер (MVP) | не начат | | |
 | 4. Надёжность и защита | не начат | | |
 | 5. Наблюдаемость и эксплуатация | не начат | | |
@@ -22,6 +22,29 @@
 | 7. Расширения | не начат | | |
 
 ## Журнал сеансов (новые записи сверху)
+
+### 2026-12-06 — Ревью и доработка этапа 2
+- Сделано: устранены все 3 Major, 5 Minor и 3 Nit замечания по итогам ревью этапа 2:
+  - `EventService.ListEventsAsync`: границы `from`/`to` нормализуются в UTC через `.ToUniversalTime()` перед SQL-запросом (устранено падение `500` на ненулевом смещении часового пояса в Npgsql);
+  - `EventService.IngestEventAsync`: перед созданием deliveries берутся разделяемые блокировки `FOR SHARE` на строках `endpoints` (устранена гонка с `DELETE`/`PATCH` endpoint'а), добавлен быстрый read до транзакции для штатных повторов `Idempotency-Key`, уточнён `ConstraintName == "ux_events_tenant_idempotency_key"`, подсчёт исходных доставок объединён в один запрос с фильтром `ReplayOf == null`, `Guid.CreateVersion7(now)` привязан к `TimeProvider`, а `traceparent` валидируется через `ActivityContext.TryParse`;
+  - `EventValidator`: добавлен рекурсивный обход `JsonElement` (до глубины 64) с проверкой `\u0000` и непарных UTF-16 суррогатов (`422` вместо `500` от PostgreSQL `jsonb`); убран лишний `.TrimEnd()`;
+  - `EventEndpoints` / `ProblemResults` / `docs/API.md`: добавлен потоковый ограничитель `BoundedReadStream` для защиты от неограниченных chunked-запросов без `Content-Length`, `ProblemResults.UnsupportedMediaType`, валидация query-параметра `eventType` (`400`), метаданные OpenAPI для заголовка `Idempotency-Key`, а также примеры ответов `GET /v1/events` и `GET /v1/events/{id}` в `docs/API.md`;
+  - добавлены 7 unit-тестов и 8 интеграционных тестов (фильтры `from`/`to` в UTC и `+03:00`, барьерный тест гонки `POST /v1/events` vs `DELETE /v1/endpoints/{id}`, `\u0000`/суррогаты, chunked `413`, `401` и невалидные параметры/заголовки, строгая проверка `TraceId`, неизменность `deliveries` после replay, изоляция fan-out, проверка `Idempotency-Key` в `/openapi/v1.json`).
+- Решения: по согласованию с владельцем допущен параметризованный `FromSqlInterpolated("SELECT * FROM endpoints ... FOR SHARE")` в `EventService.IngestEventAsync` для сериализации fan-out с `DELETE`/`PATCH` endpoint'а.
+- Следующий шаг: зафиксировать изменения локальным коммитом и перейти к этапу 3 («Диспетчер (MVP)»).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release` (244/244 зелёные), `dotnet list package --vulnerable --include-transitive`.
+
+### 2026-12-06 — Этап 2 — Приём событий
+- Сделано:
+  - в `HookRelay.Core` добавлен `EventValidator` (проверка `eventType`, JSON-объекта `payload`, лимита `DeliveryOptions.MaxPayloadBytes` и `Idempotency-Key` ≤ 255);
+  - в `HookRelay.Infrastructure` реализован `EventService`: приём события и пакетное создание deliveries для `Active` и `CircuitOpen` endpoint'ов в одной транзакции, обработка гонки `Idempotency-Key` через `SQLSTATE 23505` (`200 OK` + `Idempotent-Replayed: true`), сохранение `traceparent`, `ListEventsAsync` (фильтры `eventType`/`from`/`to`, cursor-пагинация) и `GetEventAsync` (сводка deliveries по статусам);
+  - в `HookRelay.Api` добавлены контракты и маршруты `/v1/events` (`POST`, `GET`, `GET /{id}`), ограничение размера запроса и возврат `413 Payload Too Large` (RFC 9457) при превышении; дополнен `requests.http`;
+  - добавлены 21 unit-тест (`EventValidatorTests`) и 9 интеграционных тестов (`EventEndpointsTests`, `TenantIsolationTests`): гонка 50 параллельных запросов с одним `Idempotency-Key`, fan-out на разные подписки и статусы, откат транзакции при сбое между вставками `events` и `deliveries`, лимит `413`, `traceparent`, пагинация и изоляция tenant'ов.
+- Решения: по согласованию с владельцем `GET /v1/events` возвращает краткие элементы без `payload` (`EventSummaryResponse` с `deliveriesCount`), `GET /v1/events/{id}` возвращает полный `payload` и агрегированную сводку `deliveries: { total, pending, inFlight, succeeded, failed }`, превышение размера во всех случаях возвращает `413 Payload Too Large`, а `(S)`-задачи `FR-A5` и `FR-C6` перенесены в этап 7.
+- Пакеты: новых пакетов не добавлялось.
+- Проблемы и техдолг: проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
+- Следующий шаг: после ревью и проверки владельцем зафиксировать изменения локальным коммитом и перейти к этапу 3 («Диспетчер (MVP)»).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release` (229/229 зелёные), `dotnet list package --vulnerable --include-transitive`, сценарий из `requests.http` при запущенном `docker compose up -d`.
 
 ### 2026-12-06 — Ревью и доработка этапа 1
 - Сделано: устранены 2 Major и 2 Minor замечания по итогам ревью этапа 1:
@@ -95,6 +118,7 @@
 - Для сохранения ссылочной целостности `deliveries.endpoint_id -> endpoints.id` при `DELETE /v1/endpoints/{id}` согласовано мягкое удаление `endpoints.deleted_at` с переводом незавершённых доставок в `failed` (`last_error = 'endpoint_deleted'`), отражено в `docs/ARCHITECTURE.md`.
 - Длина `api_keys.key_prefix` согласована в 16 символов (`hr_live_` + первые 8 символов случайной части), а `GET /v1/api-keys` возвращает только активные ключи (`revoked_at IS NULL`), отражено в `docs/ARCHITECTURE.md` и `docs/API.md`.
 - В `ApiKeyService.RevokeApiKeyAsync` по согласованию с владельцем допущен параметризованный `ExecuteSqlInterpolatedAsync("SELECT 1 FROM tenants WHERE id = {tenantId} FOR UPDATE")` (сверх `claim`/`cleanup` в `AGENTS.md`) для сериализации отзыва ключей поверх конкурентных `READ COMMITTED`-обновлений `last_used_at` при аутентификации.
+- В `EventService.IngestEventAsync` по согласованию с владельцем допущен параметризованный `FromSqlInterpolated("SELECT * FROM endpoints ... FOR SHARE")` (сверх `claim`/`cleanup` в `AGENTS.md`) для сериализации fan-out с конкурентным `DELETE`/`PATCH` endpoint'а без блокировки параллельных `POST /v1/events`.
 
 ## Вопросы к владельцу
 

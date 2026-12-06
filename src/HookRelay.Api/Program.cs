@@ -184,6 +184,7 @@ app.MapHealthChecks("/health/ready");
 app.MapAdminEndpoints();
 app.MapApiKeyEndpoints();
 app.MapWebhookEndpoints();
+app.MapEventEndpoints();
 
 await app.RunAsync();
 

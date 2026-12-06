@@ -1,0 +1,98 @@
+# HookRelay — Stage 1 HTTP requests (Visual Studio .http runner)
+#
+# Prerequisites:
+# 1. Start PostgreSQL:
+#      docker compose up -d
+# 2. Configure the development admin key via user-secrets (never commit secrets):
+#      dotnet user-secrets set "Admin:ApiKey" "dev-admin-key-change-me" --project src/HookRelay.Api
+# 3. Start the API:
+#      dotnet run --project src/HookRelay.Api
+
+@baseUrl = http://localhost:5281
+@adminKey = dev-admin-key-change-me
+
+### Health check
+GET {{baseUrl}}/health/live
+
+### 1. Create a tenant (returns initial API key secret once)
+# @name createTenant
+POST {{baseUrl}}/admin/tenants
+X-Admin-Key: {{adminKey}}
+Content-Type: application/json
+
+{
+  "name": "Acme Inc."
+}
+
+### Capture initial API key secret from createTenant response
+@apiKey = {{createTenant.response.body.$.apiKey.secret}}
+
+### 2. Create an additional API key (returns secret once)
+# @name createApiKey
+POST {{baseUrl}}/v1/api-keys
+Authorization: Bearer {{apiKey}}
+Content-Type: application/json
+
+{
+  "name": "ci"
+}
+
+### Capture secondary API key ID
+@secondaryKeyId = {{createApiKey.response.body.$.id}}
+
+### 3. List active API keys (no secrets returned)
+GET {{baseUrl}}/v1/api-keys?limit=50
+Authorization: Bearer {{apiKey}}
+
+### 4. Revoke the secondary API key
+DELETE {{baseUrl}}/v1/api-keys/{{secondaryKeyId}}
+Authorization: Bearer {{apiKey}}
+
+### 5. Create a webhook endpoint (returns whsec_ signing secret once)
+# @name createEndpoint
+POST {{baseUrl}}/v1/endpoints
+Authorization: Bearer {{apiKey}}
+Content-Type: application/json
+
+{
+  "url": "https://example.com/hooks/orders",
+  "description": "Order service",
+  "eventTypes": ["order.created", "order.*"],
+  "maxConcurrency": 8
+}
+
+### Capture endpoint ID
+@endpointId = {{createEndpoint.response.body.$.id}}
+
+### 6. List webhook endpoints (no secrets returned)
+GET {{baseUrl}}/v1/endpoints?limit=50
+Authorization: Bearer {{apiKey}}
+
+### 7. Get endpoint details (no secret returned)
+GET {{baseUrl}}/v1/endpoints/{{endpointId}}
+Authorization: Bearer {{apiKey}}
+
+### 8. Partially update endpoint (disable / update concurrency)
+PATCH {{baseUrl}}/v1/endpoints/{{endpointId}}
+Authorization: Bearer {{apiKey}}
+Content-Type: application/json
+
+{
+  "description": "Order service (paused)",
+  "maxConcurrency": 4,
+  "enabled": false
+}
+
+### 9. Re-enable endpoint
+PATCH {{baseUrl}}/v1/endpoints/{{endpointId}}
+Authorization: Bearer {{apiKey}}
+Content-Type: application/json
+
+{
+  "enabled": true
+}
+
+### 10. Delete endpoint
+DELETE {{baseUrl}}/v1/endpoints/{{endpointId}}
+Authorization: Bearer {{apiKey}}
+

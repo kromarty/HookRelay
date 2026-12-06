@@ -12,13 +12,22 @@ public sealed class PostgresContainerFixture : IAsyncLifetime
 
     public string ConnectionString => _container.GetConnectionString();
 
+    public DatabaseApiFactory Factory { get; private set; } = null!;
+
     public async Task InitializeAsync()
     {
         await _container.StartAsync();
+        Factory = new DatabaseApiFactory(ConnectionString);
+        using var _ = Factory.CreateClient();
     }
 
     public async Task DisposeAsync()
     {
+        if (Factory is not null)
+        {
+            await Factory.DisposeAsync();
+        }
+
         await _container.DisposeAsync();
     }
 }

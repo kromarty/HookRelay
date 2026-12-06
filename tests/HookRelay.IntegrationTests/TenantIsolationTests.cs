@@ -1,0 +1,146 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using HookRelay.Api.Auth;
+using HookRelay.Api.Contracts;
+using Shouldly;
+
+namespace HookRelay.IntegrationTests;
+
+[Collection(PostgresDatabaseSuite.Name)]
+public sealed class TenantIsolationTests : IAsyncLifetime
+{
+    private readonly PostgresContainerFixture _fixture;
+
+    public TenantIsolationTests(PostgresContainerFixture fixture)
+    {
+        _fixture = fixture;
+    }
+
+    public Task InitializeAsync()
+    {
+        _fixture.Factory.LogSink.Clear();
+        return _fixture.Factory.ResetDatabaseAsync();
+    }
+
+    public Task DisposeAsync() => Task.CompletedTask;
+
+    [Fact]
+    public async Task ApiKeyEndpoints_ForeignTenantResource_ReturnsNotFoundAndLeavesKeyIntact()
+    {
+        using var clientA = _fixture.Factory.CreateClient();
+        using var clientB = _fixture.Factory.CreateClient();
+
+        var tenantA = await TestApiHelpers.CreateTenantAsync(clientA, "Tenant A");
+        var tenantB = await TestApiHelpers.CreateTenantAsync(clientB, "Tenant B");
+
+        clientA.AuthorizeWithBearer(tenantA.ApiKey.Secret);
+        clientB.AuthorizeWithBearer(tenantB.ApiKey.Secret);
+
+        using var keyRespA = await clientA.PostAsJsonAsync("/v1/api-keys", new CreateApiKeyRequest("a-secondary"));
+        var keyA = await keyRespA.Content.ReadFromJsonAsync<CreateApiKeyResponse>();
+        keyA.ShouldNotBeNull();
+
+        using var listB = await clientB.GetAsync(new Uri("/v1/api-keys", UriKind.Relative));
+        var pageB = await listB.Content.ReadFromJsonAsync<PagedResponse<ApiKeyItemResponse>>();
+        pageB!.Items.ShouldNotContain(k => k.Id == tenantA.ApiKey.Id || k.Id == keyA.Id);
+
+        using var deleteAttempt = await clientB.DeleteAsync(new Uri($"/v1/api-keys/{keyA.Id}", UriKind.Relative));
+        deleteAttempt.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        deleteAttempt.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+
+        using var listA = await clientA.GetAsync(new Uri("/v1/api-keys", UriKind.Relative));
+        var pageA = await listA.Content.ReadFromJsonAsync<PagedResponse<ApiKeyItemResponse>>();
+        pageA!.Items.ShouldContain(k => k.Id == keyA.Id);
+    }
+
+    [Fact]
+    public async Task WebhookEndpoints_ForeignTenantResource_ReturnsNotFoundOnGetPatchAndDelete()
+    {
+        using var clientA = _fixture.Factory.CreateClient();
+        using var clientB = _fixture.Factory.CreateClient();
+
+        var tenantA = await TestApiHelpers.CreateTenantAsync(clientA, "Tenant A");
+        var tenantB = await TestApiHelpers.CreateTenantAsync(clientB, "Tenant B");
+
+        clientA.AuthorizeWithBearer(tenantA.ApiKey.Secret);
+        clientB.AuthorizeWithBearer(tenantB.ApiKey.Secret);
+
+        using var createResp = await clientA.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/hooks/a", "Tenant A endpoint", ["order.*"], 8, true));
+        var endpointA = await createResp.Content.ReadFromJsonAsync<CreateEndpointResponse>();
+        endpointA.ShouldNotBeNull();
+
+        using var getAttempt = await clientB.GetAsync(new Uri($"/v1/endpoints/{endpointA.Id}", UriKind.Relative));
+        getAttempt.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        using var patchRequest = new HttpRequestMessage(HttpMethod.Patch, $"/v1/endpoints/{endpointA.Id}")
+        {
+            Content = new StringContent("""{"enabled": false}""", Encoding.UTF8, "application/json")
+        };
+        using var patchAttempt = await clientB.SendAsync(patchRequest);
+        patchAttempt.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        using var deleteAttempt = await clientB.DeleteAsync(new Uri($"/v1/endpoints/{endpointA.Id}", UriKind.Relative));
+        deleteAttempt.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        using var listB = await clientB.GetAsync(new Uri("/v1/endpoints", UriKind.Relative));
+        var pageB = await listB.Content.ReadFromJsonAsync<PagedResponse<EndpointSummaryResponse>>();
+        pageB!.Items.ShouldBeEmpty();
+
+        using var verifyA = await clientA.GetAsync(new Uri($"/v1/endpoints/{endpointA.Id}", UriKind.Relative));
+        verifyA.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var detailsA = await verifyA.Content.ReadFromJsonAsync<EndpointDetailsResponse>();
+        detailsA!.Status.ShouldBe("active");
+    }
+
+    [Fact]
+    public async Task AllStageOneOperations_WhenExecuted_NeverWriteKeysOrSecretsToLogs()
+    {
+        using var client = _fixture.Factory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Audit Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var createKeyResp = await client.PostAsJsonAsync("/v1/api-keys", new CreateApiKeyRequest("audit-key"));
+        var extraKey = await createKeyResp.Content.ReadFromJsonAsync<CreateApiKeyResponse>();
+        extraKey.ShouldNotBeNull();
+
+        using var createEndpointResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/hooks/audit", "Audit", ["*"], 8, true));
+        var endpoint = await createEndpointResp.Content.ReadFromJsonAsync<CreateEndpointResponse>();
+        endpoint.ShouldNotBeNull();
+
+        const string bogusApiKey = "hr_live_bogus_secret_that_must_not_be_logged_999";
+        using var badClient = _fixture.Factory.CreateClient();
+        badClient.AuthorizeWithBearer(bogusApiKey);
+        using var badAuthResp = await badClient.GetAsync(new Uri("/v1/endpoints", UriKind.Relative));
+        badAuthResp.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+
+        const string bogusAdminKey = "bogus-admin-key-must-not-appear-in-logs";
+        using var badAdminReq = new HttpRequestMessage(HttpMethod.Post, "/admin/tenants")
+        {
+            Content = JsonContent.Create(new CreateTenantRequest("X"))
+        };
+        badAdminReq.Headers.Add(AdminKeyEndpointFilter.HeaderName, bogusAdminKey);
+        using var badAdminResp = await badClient.SendAsync(badAdminReq);
+        badAdminResp.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+
+        var logs = _fixture.Factory.LogSink.Entries;
+        logs.ShouldNotBeEmpty();
+
+        foreach (var entry in logs)
+        {
+            entry.ShouldNotContain(DatabaseApiFactory.AdminKey);
+            entry.ShouldNotContain(bogusAdminKey);
+            entry.ShouldNotContain(tenant.ApiKey.Secret);
+            entry.ShouldNotContain(extraKey.Secret);
+            entry.ShouldNotContain(bogusApiKey);
+            entry.ShouldNotContain(endpoint.Secret);
+            entry.ShouldNotContain("whsec_");
+        }
+    }
+}
+

@@ -55,9 +55,9 @@ deploy/                      Grafana provisioning, Dockerfile'ы (этап 5)
 
 **tenants**: `id`, `name`, `created_at`.
 
-**api_keys**: `id`, `tenant_id`, `name`, `key_prefix` (первые 8 символов для отображения), `key_hash` (SHA-256, уникальный индекс), `created_at`, `last_used_at`, `revoked_at`.
+**api_keys**: `id`, `tenant_id`, `name`, `key_prefix` (первые 16 символов для отображения, например `hr_live_AbCdEfGh`), `key_hash` (SHA-256, уникальный индекс), `created_at`, `last_used_at`, `revoked_at`.
 
-**endpoints**: `id`, `tenant_id`, `url`, `description`, `event_types text[]`, `secret_protected` (зашифровано Data Protection), `previous_secret_protected`, `previous_secret_expires_at`, `status` (`active` | `circuit_open` | `disabled`), `max_concurrency`, `consecutive_failures`, `circuit_open_until`, `circuit_trips`, `probe_locked_until`, `disabled_reason`, `created_at`, `updated_at`.
+**endpoints**: `id`, `tenant_id`, `url`, `description`, `event_types text[]`, `secret_protected` (зашифровано Data Protection), `previous_secret_protected`, `previous_secret_expires_at`, `status` (`active` | `circuit_open` | `disabled`), `max_concurrency`, `consecutive_failures`, `circuit_open_until`, `circuit_trips`, `probe_locked_until`, `disabled_reason`, `created_at`, `updated_at`, `deleted_at` (nullable, мягкое удаление для сохранения ссылочной целостности `deliveries`).
 
 **events**: `id`, `tenant_id`, `event_type`, `payload jsonb`, `idempotency_key` (nullable), `traceparent` (nullable), `created_at`.
 Уникальный частичный индекс: `(tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
@@ -121,6 +121,7 @@ WITH due AS (
          OR (d.status = 'in_flight' AND d.locked_until   <  now())
           )
       AND e.status = 'active'
+      AND e.deleted_at IS NULL
     ORDER BY d.next_attempt_at
     LIMIT @batch
     FOR UPDATE OF d SKIP LOCKED

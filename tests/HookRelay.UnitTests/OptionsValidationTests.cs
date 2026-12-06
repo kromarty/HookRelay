@@ -20,6 +20,7 @@ public sealed class OptionsValidationTests
 
         isValid.ShouldBeTrue();
         results.ShouldBeEmpty();
+        options.EnableOtlpExporter.ShouldBeTrue();
     }
 
     [Theory]
@@ -121,6 +122,76 @@ public sealed class OptionsValidationTests
 
         isValid.ShouldBeFalse();
         results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.HeartbeatIntervalSeconds)));
+    }
+
+    [Fact]
+    public void DatabaseOptions_EmptyConnectionString_FailsValidation()
+    {
+        var options = new DatabaseOptions();
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(DatabaseOptions.ConnectionString)));
+    }
+
+    [Fact]
+    public void AdminOptions_EmptyApiKey_FailsValidation()
+    {
+        var options = new AdminOptions();
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(AdminOptions.ApiKey)));
+    }
+
+    [Fact]
+    public void DeliveryOptions_DefaultValues_AreValid()
+    {
+        var options = new DeliveryOptions();
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeTrue();
+        results.ShouldBeEmpty();
+        options.AllowHttp.ShouldBeFalse();
+        options.AllowPrivateNetworks.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void DeliveryOptions_LeaseNotGreaterThanTimeout_FailsValidation()
+    {
+        var options = new DeliveryOptions
+        {
+            RequestTimeoutSeconds = 30,
+            LeaseSeconds = 30
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(DeliveryOptions.LeaseSeconds)));
     }
 }
 

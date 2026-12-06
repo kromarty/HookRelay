@@ -12,5 +12,7 @@ public sealed class OpenTelemetryOptions
     [Required]
     [HttpUrl]
     public string OtlpEndpoint { get; set; } = "http://localhost:4317";
+
+    public bool EnableOtlpExporter { get; set; } = true;
 }
 

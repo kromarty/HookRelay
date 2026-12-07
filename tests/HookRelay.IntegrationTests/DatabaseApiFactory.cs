@@ -87,9 +87,11 @@ public sealed class DeterministicTestHostResolver : IHostResolver
 
 public sealed class TestLogSink : ILogEventSink
 {
-    private readonly ConcurrentQueue<string> _entries = new();
+    private readonly ConcurrentQueue<(LogEventLevel Level, string Message)> _entries = new();
 
-    public IReadOnlyCollection<string> Entries => _entries.ToArray();
+    public IReadOnlyCollection<string> Entries => _entries.Select(e => e.Message).ToArray();
+
+    public IReadOnlyCollection<(LogEventLevel Level, string Message)> DetailedEntries => _entries.ToArray();
 
     public void Clear()
     {
@@ -108,6 +110,6 @@ public sealed class TestLogSink : ILogEventSink
             " ",
             logEvent.Properties.Select(kvp => $"{kvp.Key}={kvp.Value}"));
 
-        _entries.Enqueue($"{writer} | {propertiesText}");
+        _entries.Enqueue((logEvent.Level, $"{writer} | {propertiesText}"));
     }
 }

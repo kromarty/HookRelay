@@ -12,6 +12,8 @@ namespace HookRelay.IntegrationTests;
 
 public sealed class WorkerStartupTests
 {
+    private const string StubConnectionString = "Host=localhost;Port=5432;Database=hookrelay_stub;Username=hookrelay;Password=hookrelay";
+
     [Fact]
     public async Task StartAsync_WithValidConfiguration_StartsAndStopsCleanly()
     {
@@ -19,7 +21,8 @@ public sealed class WorkerStartupTests
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["OpenTelemetry:EnableOtlpExporter"] = "false",
-            ["OpenTelemetry:ServiceName"] = "HookRelay.Worker.Test"
+            ["OpenTelemetry:ServiceName"] = "HookRelay.Worker.Test",
+            ["Database:ConnectionString"] = StubConnectionString
         });
         using var host = builder.Build();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -43,7 +46,8 @@ public sealed class WorkerStartupTests
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["OpenTelemetry:EnableOtlpExporter"] = "true",
-            ["OpenTelemetry:OtlpEndpoint"] = "http://localhost:4319"
+            ["OpenTelemetry:OtlpEndpoint"] = "http://localhost:4319",
+            ["Database:ConnectionString"] = StubConnectionString
         });
         using var host = builder.Build();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -69,7 +73,8 @@ public sealed class WorkerStartupTests
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["OpenTelemetry:EnableOtlpExporter"] = "false",
-            ["OpenTelemetry:OtlpEndpoint"] = endpoint
+            ["OpenTelemetry:OtlpEndpoint"] = endpoint,
+            ["Database:ConnectionString"] = StubConnectionString
         });
         using var host = builder.Build();
 
@@ -83,7 +88,8 @@ public sealed class WorkerStartupTests
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["OpenTelemetry:EnableOtlpExporter"] = "false",
-            ["OpenTelemetry:ServiceName"] = string.Empty
+            ["OpenTelemetry:ServiceName"] = string.Empty,
+            ["Database:ConnectionString"] = StubConnectionString
         });
         using var host = builder.Build();
 
@@ -100,7 +106,37 @@ public sealed class WorkerStartupTests
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["OpenTelemetry:EnableOtlpExporter"] = "false",
-            ["Worker:HeartbeatIntervalSeconds"] = intervalSeconds
+            ["Worker:HeartbeatIntervalSeconds"] = intervalSeconds,
+            ["Database:ConnectionString"] = StubConnectionString
+        });
+        using var host = builder.Build();
+
+        await Should.ThrowAsync<OptionsValidationException>(() => host.StartAsync());
+    }
+
+    [Fact]
+    public async Task StartAsync_MissingDatabaseConnectionString_ThrowsOptionsValidationException()
+    {
+        var builder = WorkerHost.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = string.Empty
+        });
+        using var host = builder.Build();
+
+        await Should.ThrowAsync<OptionsValidationException>(() => host.StartAsync());
+    }
+
+    [Fact]
+    public async Task StartAsync_InvalidClaimPollInterval_ThrowsOptionsValidationException()
+    {
+        var builder = WorkerHost.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = StubConnectionString,
+            ["Worker:ClaimPollIntervalMilliseconds"] = "5"
         });
         using var host = builder.Build();
 

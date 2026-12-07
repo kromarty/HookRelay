@@ -1,0 +1,180 @@
+using HookRelay.Core.Delivery;
+using HookRelay.Core.Entities;
+using HookRelay.Core.Options;
+using HookRelay.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace HookRelay.Infrastructure.Deliveries;
+
+public enum DeliveryWriteStatus
+{
+    Recorded = 0,
+    LeaseLost = 1
+}
+
+public sealed partial class DeliveryResultWriter
+{
+    private readonly HookRelayDbContext _dbContext;
+    private readonly BackoffCalculator _backoffCalculator;
+    private readonly IOptions<DeliveryOptions> _deliveryOptions;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger<DeliveryResultWriter> _logger;
+
+    public DeliveryResultWriter(
+        HookRelayDbContext dbContext,
+        BackoffCalculator backoffCalculator,
+        IOptions<DeliveryOptions> deliveryOptions,
+        TimeProvider timeProvider,
+        ILogger<DeliveryResultWriter> logger)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        ArgumentNullException.ThrowIfNull(backoffCalculator);
+        ArgumentNullException.ThrowIfNull(deliveryOptions);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        _dbContext = dbContext;
+        _backoffCalculator = backoffCalculator;
+        _deliveryOptions = deliveryOptions;
+        _timeProvider = timeProvider;
+        _logger = logger;
+    }
+
+    public async Task<DeliveryWriteStatus> WriteResultAsync(
+        ClaimedDelivery delivery,
+        string workerId,
+        DeliveryAttemptResult attemptResult,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(delivery);
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
+        ArgumentNullException.ThrowIfNull(attemptResult);
+
+        var options = _deliveryOptions.Value;
+        var now = _timeProvider.GetUtcNow();
+
+        DeliveryStatus nextStatus;
+        DateTimeOffset? completedAt;
+        DateTimeOffset? nextAttemptAt;
+        string? lastError;
+
+        if (attemptResult.Outcome == DeliveryOutcomeKind.Success)
+        {
+            nextStatus = DeliveryStatus.Succeeded;
+            completedAt = now;
+            nextAttemptAt = null;
+            lastError = null;
+        }
+        else
+        {
+            lastError = WebhookSender.TruncateError(
+                attemptResult.Error
+                ?? (attemptResult.StatusCode.HasValue
+                    ? $"HTTP {attemptResult.StatusCode.Value}"
+                    : "Delivery failed."));
+
+            if (delivery.AttemptCount >= options.MaxAttempts)
+            {
+                nextStatus = DeliveryStatus.Failed;
+                completedAt = now;
+                nextAttemptAt = null;
+            }
+            else
+            {
+                nextStatus = DeliveryStatus.Pending;
+                completedAt = null;
+                nextAttemptAt = _backoffCalculator.CalculateNextAttemptAt(delivery.AttemptCount, options);
+            }
+        }
+
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        // Lock endpoints before deliveries to match EndpointService.DeleteEndpointAsync and prevent 40P01 deadlocks.
+        var updatedEndpoints = attemptResult.Outcome == DeliveryOutcomeKind.Success
+            ? await _dbContext.Endpoints
+                .Where(e => e.Id == delivery.EndpointId && e.DeletedAt == null)
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(e => e.ConsecutiveFailures, 0),
+                    cancellationToken)
+            : await _dbContext.Endpoints
+                .Where(e => e.Id == delivery.EndpointId && e.DeletedAt == null)
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(e => e.ConsecutiveFailures, e => e.ConsecutiveFailures + 1),
+                    cancellationToken);
+
+        if (updatedEndpoints == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            LogLeaseLost(_logger, delivery.DeliveryId, workerId, delivery.AttemptCount);
+            return DeliveryWriteStatus.LeaseLost;
+        }
+
+        // Fencing check includes AttemptCount so a stalled task on the same worker cannot overwrite a reclaimed attempt.
+        var updatedRows = await _dbContext.Deliveries
+            .Where(d => d.Id == delivery.DeliveryId
+                && d.LockedBy == workerId
+                && d.Status == DeliveryStatus.InFlight
+                && d.AttemptCount == delivery.AttemptCount)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(d => d.Status, nextStatus)
+                    .SetProperty(d => d.CompletedAt, completedAt)
+                    .SetProperty(d => d.NextAttemptAt, nextAttemptAt)
+                    .SetProperty(d => d.LockedBy, (string?)null)
+                    .SetProperty(d => d.LockedUntil, (DateTimeOffset?)null)
+                    .SetProperty(d => d.LastStatusCode, attemptResult.StatusCode)
+                    .SetProperty(d => d.LastError, lastError),
+                cancellationToken);
+
+        if (updatedRows == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            LogLeaseLost(_logger, delivery.DeliveryId, workerId, delivery.AttemptCount);
+            return DeliveryWriteStatus.LeaseLost;
+        }
+
+        var attempt = new DeliveryAttempt
+        {
+            Id = Guid.CreateVersion7(attemptResult.StartedAt),
+            DeliveryId = delivery.DeliveryId,
+            AttemptNo = delivery.AttemptCount,
+            StartedAt = attemptResult.StartedAt.ToUniversalTime(),
+            DurationMs = attemptResult.DurationMs,
+            StatusCode = attemptResult.StatusCode,
+            Error = WebhookSender.TruncateError(attemptResult.Error),
+            ResponseSnippet = attemptResult.ResponseSnippet
+        };
+
+        _dbContext.DeliveryAttempts.Add(attempt);
+        await _dbContext.SaveChangesAsync(cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
+
+        if (nextStatus == DeliveryStatus.Failed)
+        {
+            LogDeliveryMovedToDeadLetter(_logger, delivery.DeliveryId, delivery.EndpointId, delivery.AttemptCount);
+        }
+
+        return DeliveryWriteStatus.Recorded;
+    }
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Lost lease for delivery {DeliveryId} held by worker {WorkerId} on attempt {AttemptCount}; discarding result")]
+    private static partial void LogLeaseLost(
+        ILogger logger,
+        Guid deliveryId,
+        string workerId,
+        int attemptCount);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Delivery {DeliveryId} for endpoint {EndpointId} exhausted {AttemptCount} attempts and moved to failed")]
+    private static partial void LogDeliveryMovedToDeadLetter(
+        ILogger logger,
+        Guid deliveryId,
+        Guid endpointId,
+        int attemptCount);
+}

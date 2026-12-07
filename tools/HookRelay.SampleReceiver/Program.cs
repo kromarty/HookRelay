@@ -1,7 +1,14 @@
-var builder = WebApplication.CreateBuilder(args);
+namespace HookRelay.SampleReceiver;
 
-var app = builder.Build();
+internal static class Program
+{
+    private static async Task Main(string[] args)
+    {
+        var builder = SampleReceiverApp.CreateBuilder(args);
+        var app = builder.Build();
 
-app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+        app.MapEndpoints();
 
-await app.RunAsync();
+        await app.RunAsync();
+    }
+}

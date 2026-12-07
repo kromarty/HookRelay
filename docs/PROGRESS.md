@@ -4,9 +4,9 @@
 
 ## Текущее состояние
 
-- Текущий этап: **2. Приём событий — завершён** (следующий: **3. Диспетчер (MVP)**)
-- Последнее обновление: 2026-12-06
-- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release` — 143 unit + 101 integration пройдены (244/244)
+- Текущий этап: **3. Диспетчер (MVP) — завершён** (следующий: **4. Надёжность и защита**)
+- Последнее обновление: 2026-12-07
+- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release --no-build` — 217 unit + 134 integration пройдены (351/351; 3 последовательных прогона на Stage 3 зелёные)
 
 ## Статус этапов
 
@@ -15,13 +15,39 @@
 | 0. Каркас | завершён | 2026-12-05 | Каркас, хосты, ревью + фиксы, тесты (33/33), Grafana OTLP, CI #3 (`643f94c`) зелёный |
 | 1. Домен, tenant'ы, endpoint'ы | завершён | 2026-12-06 | Схема БД + миграция `Initial`, `X-Admin-Key`, API-ключи, CRUD endpoint'ов + Data Protection, SSRF, ревью + фиксы, тесты (199/199) |
 | 2. Приём событий | завершён | 2026-12-06 | `POST /v1/events` (идемпотентность `23505`, fan-out + `FOR SHARE`, `413`), `GET /v1/events` и `GET /v1/events/{id}`, `traceparent`, ревью + фиксы, тесты (244/244) |
-| 3. Диспетчер (MVP) | не начат | | |
+| 3. Диспетчер (MVP) | завершён | 2026-12-07 | MVP диспетчера, `Verification`, `BackoffCalculator`, claim + `EXPLAIN`, `WebhookSender`, `DeliveryResultWriter`, `GET /v1/deliveries*`, `SampleReceiver`, ревью + фиксы, тесты (351/351) |
 | 4. Надёжность и защита | не начат | | |
 | 5. Наблюдаемость и эксплуатация | не начат | | |
 | 6. Производительность и документация | не начат | | |
 | 7. Расширения | не начат | | |
 
 ## Журнал сеансов (новые записи сверху)
+
+### 2026-12-07 — Ревью и доработка этапа 3
+- Сделано: устранены все 4 Major и 5 Minor замечаний по итогам независимого ревью этапа 3:
+  - `WebhookSender.SendAsync` и `DeliveryDispatcher.ProcessSingleDeliveryAsync` (Major 1, Minor 2, Minor 5): добавлена обработка `IOException`/`HttpIOException` при чтении потока ответа (`Network`) и таймаута в виде `IOException` (`Timeout`); любое непредвиденное исключение при отправке теперь формирует `DeliveryAttemptResult(InternalError)` и гарантированно записывается через `DeliveryResultWriter` (без бесконечного цикла поверх `MaxAttempts`), используется 5-секундный grace-период записи при остановке и неблокирующий `writer.TryWrite`; добавлен `ActivitySource("HookRelay")` (`deliver` с `parentContext`) для сквозного сохранения `TraceId`;
+  - `DeliveryResultWriter.WriteResultAsync` (Major 2, Major 3): добавлена монотонная fencing-проверка `d.AttemptCount == delivery.AttemptCount` (запоздавшая задача того же воркера не затирает перехваченный lease следующей попытки); порядок блокировок выровнен на `endpoints` (`DeletedAt == null`) → `deliveries` → `delivery_attempts` как в `EndpointService.DeleteEndpointAsync` (исключён deadlock `40P01`);
+  - `SampleReceiverOptions` / `SampleReceiverApp` / `requests.http` (Major 4): `signatureVerified` инициализируется в `false`; добавлен флаг `AllowUnsigned` (по умолчанию `false`), валидация `SigningSecret` через `WebhookSigner.IsValidSecret` на старте и явное предупреждение в лог при `AllowUnsigned = true` (`verified=False`);
+  - `DeliveryOptions` (Minor 4): диапазон `ResponseSnippetBytes` сужен до `[Range(64, 1024)]` по схеме БД, добавлена проверка `BackoffCapSeconds >= BackoffBaseSeconds`;
+  - добавлены 16 unit-тестов (`WebhookSigner.IsValidSecret`, `DeliveryOptions` границы, обрыв `IOException`/`HttpIOException` и таймаут потока в `WebhookSenderTests`) и 10 интеграционных тестов (`FR-E7` + `FR-D7`, fencing на одном воркере, гонка `WriteResultAsync` vs `DELETE /v1/endpoints/{id}`, `302` без редиректа на реальном `SocketsHttpHandler`, строгий `TraceId` и отсутствие утечек секретов/подписей/payload в логах воркера, запуск двух полноценных хостов `WorkerHost` с проверкой 0 ошибок и участия обоих воркеров на 1000 deliveries, валидация `SampleReceiver` и сквозной тест `Api → Worker → SampleReceiver`).
+- Пакеты: новых пакетов не добавлялось; проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
+- Следующий шаг: зафиксировать изменения локальным коммитом и перейти к этапу 4 («Надёжность и защита» — сначала `docs/adr/0004-circuit-breaker.md`).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build` (3 прогона подряд, 351/351 зелёные), `dotnet list package --vulnerable --include-transitive`.
+
+### 2026-12-07 — Этап 3 — Диспетчер (MVP)
+- Сделано:
+  - в `HookRelay.Verification` реализованы `HookRelayHeaders`, `WebhookSigner` и `WebhookVerifier` (HMAC-SHA256, `FixedTimeEquals`, допуск ±5 мин через `TimeProvider`, несколько подписей/секретов, устойчивость к некорректному вводу);
+  - в `HookRelay.Core` добавлены `IRandomSource`, `SystemRandomSource` и `BackoffCalculator` (`delay(n) = min(cap, base · factor^(n-1))` с jitter и защитой от переполнения); в `DeliveryOptions` `BackoffBaseSeconds`/`BackoffCapSeconds` переведены в `double`, в `WorkerOptions` добавлены `ClaimPollIntervalMilliseconds` (500) и `DatabaseReadyRetrySeconds` (2);
+  - в `HookRelay.Infrastructure` реализованы `DeliveryClaimer` (сырой параметризованный SQL с `FOR UPDATE OF d SKIP LOCKED` и `now()` из БД через `NpgsqlCommand`), `WebhookSender` (именованный `HttpClient` на `SocketsHttpHandler` без редиректов, таймаут, лимит чтения 64 KB и фрагмент ответа ≤ 1024 байт), `DeliveryResultWriter` (условное обновление по `locked_by`, переходы `succeeded`/`pending`/`failed`, запись `delivery_attempts`, обновление `consecutive_failures`) и `DeliveryQueryService`;
+  - в `HookRelay.Worker` реализован конвейер `DeliveryDispatcher` (`Claimer` → bounded `Channel` `ClaimBatchSize * 2` с backpressure → `SenderConcurrency` sender-задач → `ResultWriter`) и `DeliveryDispatcherWorker` с ожиданием готовности схемы БД; в `Api` и `Worker` настроено общее имя Data Protection `SetApplicationName("HookRelay")`;
+  - в `HookRelay.Api` добавлены `GET /v1/deliveries` и `GET /v1/deliveries/{id}`, пример ответа добавлен в `docs/API.md`, обновлены запросы в `requests.http`;
+  - в `tools/HookRelay.SampleReceiver` реализованы проверка подписи через `HookRelay.Verification` и настраиваемый режим «хаоса» (`FailureRate`, `TimeoutRate`, `TimeoutDelayMilliseconds`, `FixedDelayMilliseconds`);
+  - добавлены 58 unit-тестов (`WebhookSignerTests`, `WebhookVerifierTests`, `BackoffCalculatorTests`, `WebhookSenderTests`, `OptionsValidationTests`) и 23 интеграционных теста (`DeliveryDispatcherTests`, `DeliveryEndpointsTests`, `SampleReceiverTests`, `WorkerStartupTests`, `TenantIsolationTests`), включая тест на 2 воркера и 1000 deliveries (0 дублей) и потерю lease.
+- План `EXPLAIN` для claim-запроса (PostgreSQL 17, тестовая БД): `Update on deliveries d` → `CTE due` (`Limit` → `LockRows` (`FOR UPDATE OF d SKIP LOCKED`) → `Sort (d_1.next_attempt_at)` → `Nested Loop`: `Seq Scan on endpoints e` с фильтром `deleted_at IS NULL AND status = 'active'` + `Index Scan using ix_deliveries_endpoint on deliveries d_1`) → `Nested Loop` (`CTE Scan on due` + `Index Scan using pk_deliveries on deliveries d`).
+- Решения: по согласованию с владельцем `Api` и `Worker` используют общее `SetApplicationName("HookRelay")`, `BackoffBaseSeconds`/`BackoffCapSeconds` переведены в `double`, в `WorkerOptions` добавлены `ClaimPollIntervalMilliseconds` и `DatabaseReadyRetrySeconds` при сохранении `HeartbeatWorker` на этапе 3, `GET /v1/deliveries` возвращает краткие элементы без `attempts`.
+- Пакеты: `Microsoft.Extensions.Http` `10.0.15` (MIT), `Microsoft.AspNetCore.DataProtection` `10.0.15` (MIT); проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
+- Следующий шаг: независимое ревью этапа 3, ручная проверка владельцем (`DeliveryClaimer`, `DeliveryResultWriter`, тест двух воркеров, сквозной сценарий с `SampleReceiver`), локальный коммит и переход к этапу 4.
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build` (3 прогона подряд, 325/325 зелёные), `dotnet list package --vulnerable --include-transitive`.
 
 ### 2026-12-06 — Ревью и доработка этапа 2
 - Сделано: устранены все 3 Major, 5 Minor и 3 Nit замечания по итогам ревью этапа 2:
@@ -87,11 +113,13 @@
 |---|---|---|---|
 | `coverlet.collector` | 6.0.4 | MIT | Сбор покрытия тестами (шаблон xUnit) |
 | `EFCore.NamingConventions` | 10.0.1 | Apache-2.0 | Соглашение `snake_case` для EF Core / PostgreSQL |
+| `Microsoft.AspNetCore.DataProtection` | 10.0.15 | MIT | Расшифровка секретов подписи endpoint'ов в `HookRelay.Worker` (общее приложение `"HookRelay"`) |
 | `Microsoft.AspNetCore.DataProtection.Abstractions` | 10.0.15 | MIT | Шифрование секретов подписи endpoint'ов (`whsec_…`) в `Infrastructure` |
 | `Microsoft.AspNetCore.Mvc.Testing` | 10.0.15 | MIT | `WebApplicationFactory` для интеграционных тестов API |
 | `Microsoft.AspNetCore.OpenApi` | 10.0.15 | MIT | Генерация OpenAPI-документации |
 | `Microsoft.EntityFrameworkCore.Design` | 10.0.15 | MIT | Генерация миграций EF Core (`dotnet ef`, `PrivateAssets=all`) |
 | `Microsoft.Extensions.Hosting` | 10.0.15 | MIT | Хост фоновой службы `HookRelay.Worker` |
+| `Microsoft.Extensions.Http` | 10.0.15 | MIT | `IHttpClientFactory` / `SocketsHttpHandler` для `WebhookSender` в `Infrastructure` |
 | `Microsoft.Extensions.Options.DataAnnotations` | 10.0.15 | MIT | Валидация Options через DataAnnotations в Worker |
 | `Microsoft.Extensions.TimeProvider.Testing` | 10.11.1 | MIT | `FakeTimeProvider` для детерминированных тестов |
 | `Microsoft.NET.Test.Sdk` | 17.14.1 | MIT | Инфраструктура запуска тестов .NET |
@@ -119,6 +147,7 @@
 - Длина `api_keys.key_prefix` согласована в 16 символов (`hr_live_` + первые 8 символов случайной части), а `GET /v1/api-keys` возвращает только активные ключи (`revoked_at IS NULL`), отражено в `docs/ARCHITECTURE.md` и `docs/API.md`.
 - В `ApiKeyService.RevokeApiKeyAsync` по согласованию с владельцем допущен параметризованный `ExecuteSqlInterpolatedAsync("SELECT 1 FROM tenants WHERE id = {tenantId} FOR UPDATE")` (сверх `claim`/`cleanup` в `AGENTS.md`) для сериализации отзыва ключей поверх конкурентных `READ COMMITTED`-обновлений `last_used_at` при аутентификации.
 - В `EventService.IngestEventAsync` по согласованию с владельцем допущен параметризованный `FromSqlInterpolated("SELECT * FROM endpoints ... FOR SHARE")` (сверх `claim`/`cleanup` в `AGENTS.md`) для сериализации fan-out с конкурентным `DELETE`/`PATCH` endpoint'а без блокировки параллельных `POST /v1/events`.
+- Для этапа 3 по согласованию с владельцем: `DeliveryOptions.BackoffBaseSeconds` и `BackoffCapSeconds` переведены в `double` (с сохранением значений по умолчанию `5.0` и `3600.0`), в `WorkerOptions` добавлены `ClaimPollIntervalMilliseconds` (500) и `DatabaseReadyRetrySeconds` (2), Data Protection в `Api` и `Worker` настроен с общим `SetApplicationName("HookRelay")`, `GET /v1/deliveries` возвращает краткие элементы без `attempts` (отражено в `docs/API.md`).
 
 ## Вопросы к владельцу
 

@@ -3,6 +3,10 @@ using System.Net.Http.Json;
 using System.Text;
 using HookRelay.Api.Auth;
 using HookRelay.Api.Contracts;
+using HookRelay.Core.Entities;
+using HookRelay.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
 namespace HookRelay.IntegrationTests;
@@ -205,6 +209,61 @@ public sealed class TenantIsolationTests : IAsyncLifetime
         var pageB = await listB.Content.ReadFromJsonAsync<PagedResponse<EventSummaryResponse>>();
         pageB!.Items.ShouldNotContain(e => e.Id == eventA.EventId);
         pageB.Items.ShouldContain(e => e.Id == eventB.EventId);
+    }
+
+    [Fact]
+    public async Task DeliveryEndpoints_ForeignTenantResource_ReturnsNotFoundAndFiltersOutForeignDeliveries()
+    {
+        using var clientA = _fixture.Factory.CreateClient();
+        using var clientB = _fixture.Factory.CreateClient();
+
+        var tenantA = await TestApiHelpers.CreateTenantAsync(clientA, "Tenant A");
+        var tenantB = await TestApiHelpers.CreateTenantAsync(clientB, "Tenant B");
+
+        clientA.AuthorizeWithBearer(tenantA.ApiKey.Secret);
+        clientB.AuthorizeWithBearer(tenantB.ApiKey.Secret);
+
+        using var epA = await clientA.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/hooks/a", "A", ["*"], 8, true));
+        epA.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        using var epB = await clientB.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/hooks/b", "B", ["*"], 8, true));
+        epB.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        using var evA = await clientA.PostAsJsonAsync(
+            "/v1/events",
+            new { eventType = "order.created", payload = new { id = 1 } });
+        evA.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var eventAResult = await evA.Content.ReadFromJsonAsync<IngestEventResponse>();
+
+        using var evB = await clientB.PostAsJsonAsync(
+            "/v1/events",
+            new { eventType = "order.created", payload = new { id = 2 } });
+        evB.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var eventBResult = await evB.Content.ReadFromJsonAsync<IngestEventResponse>();
+
+        Guid deliveryAId;
+        await using (var scope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            deliveryAId = await db.Deliveries
+                .Where(d => d.EventId == eventAResult!.EventId)
+                .Select(d => d.Id)
+                .SingleAsync();
+        }
+
+        using var foreignGet = await clientB.GetAsync(new Uri($"/v1/deliveries/{deliveryAId}", UriKind.Relative));
+        foreignGet.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        foreignGet.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+
+        using var listB = await clientB.GetAsync(new Uri("/v1/deliveries", UriKind.Relative));
+        listB.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var pageB = await listB.Content.ReadFromJsonAsync<PagedResponse<DeliverySummaryResponse>>();
+        pageB!.Items.ShouldNotContain(d => d.Id == deliveryAId);
+        pageB.Items.ShouldContain(d => d.EventId == eventBResult!.EventId);
     }
 }
 

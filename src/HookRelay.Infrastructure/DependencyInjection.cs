@@ -1,5 +1,7 @@
+using HookRelay.Core.Delivery;
 using HookRelay.Core.Options;
 using HookRelay.Core.Security;
+using HookRelay.Infrastructure.Deliveries;
 using HookRelay.Infrastructure.Persistence;
 using HookRelay.Infrastructure.Security;
 using HookRelay.Infrastructure.Services;
@@ -26,11 +28,26 @@ public static class DependencyInjection
         services.AddSingleton<IHostResolver, DnsHostResolver>();
         services.AddSingleton<EndpointUrlValidator>();
         services.AddSingleton<EndpointSecretProtector>();
+        services.AddSingleton<IRandomSource, SystemRandomSource>();
+        services.AddSingleton<BackoffCalculator>();
+
+        services.AddHttpClient(WebhookSender.HttpClientName, client =>
+        {
+            client.Timeout = Timeout.InfiniteTimeSpan;
+        }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        });
 
         services.AddScoped<TenantService>();
         services.AddScoped<ApiKeyService>();
         services.AddScoped<EndpointService>();
         services.AddScoped<EventService>();
+        services.AddScoped<DeliveryQueryService>();
+        services.AddScoped<DeliveryClaimer>();
+        services.AddScoped<DeliveryResultWriter>();
+        services.AddScoped<WebhookSender>();
 
         return services;
     }

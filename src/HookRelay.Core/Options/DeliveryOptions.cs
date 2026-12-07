@@ -12,14 +12,14 @@ public sealed class DeliveryOptions : IValidatableObject
     [Range(1, 100)]
     public int MaxAttempts { get; set; } = 8;
 
-    [Range(1, 3600)]
-    public int BackoffBaseSeconds { get; set; } = 5;
+    [Range(0.05, 3600.0)]
+    public double BackoffBaseSeconds { get; set; } = 5.0;
 
     [Range(1.0, 100.0)]
     public double BackoffFactor { get; set; } = 3.0;
 
-    [Range(1, 86400)]
-    public int BackoffCapSeconds { get; set; } = 3600;
+    [Range(0.05, 86400.0)]
+    public double BackoffCapSeconds { get; set; } = 3600.0;
 
     [Range(0.0, 1.0)]
     public double BackoffJitter { get; set; } = 0.2;
@@ -33,7 +33,7 @@ public sealed class DeliveryOptions : IValidatableObject
     [Range(1, 1024)]
     public int SenderConcurrency { get; set; } = 32;
 
-    [Range(64, 65536)]
+    [Range(64, 1024)]
     public int ResponseSnippetBytes { get; set; } = 1024;
 
     [Range(1024, 10_485_760)]
@@ -50,6 +50,13 @@ public sealed class DeliveryOptions : IValidatableObject
             yield return new ValidationResult(
                 "LeaseSeconds must be strictly greater than RequestTimeoutSeconds.",
                 [nameof(LeaseSeconds), nameof(RequestTimeoutSeconds)]);
+        }
+
+        if (BackoffCapSeconds < BackoffBaseSeconds)
+        {
+            yield return new ValidationResult(
+                "BackoffCapSeconds must be greater than or equal to BackoffBaseSeconds.",
+                [nameof(BackoffCapSeconds), nameof(BackoffBaseSeconds)]);
         }
     }
 }

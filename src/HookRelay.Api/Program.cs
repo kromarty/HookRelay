@@ -4,6 +4,7 @@ using HookRelay.Api.Hosting;
 using HookRelay.Core.Options;
 using HookRelay.Infrastructure;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
@@ -48,7 +49,8 @@ builder.Services
     .BindConfiguration(DeliveryOptions.SectionName)
     .ValidateDataAnnotations();
 
-builder.Services.AddDataProtection();
+builder.Services.AddDataProtection()
+    .SetApplicationName("HookRelay");
 builder.Services.AddProblemDetails();
 builder.Services.AddHookRelayInfrastructure();
 builder.Services.AddHostedService<DatabaseMigrationHostedService>();
@@ -185,6 +187,7 @@ app.MapAdminEndpoints();
 app.MapApiKeyEndpoints();
 app.MapWebhookEndpoints();
 app.MapEventEndpoints();
+app.MapDeliveryEndpoints();
 
 await app.RunAsync();
 

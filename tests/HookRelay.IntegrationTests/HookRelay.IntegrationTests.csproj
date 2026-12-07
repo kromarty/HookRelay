@@ -19,6 +19,7 @@
     <ProjectReference Include="..\..\src\HookRelay.Api\HookRelay.Api.csproj" />
     <ProjectReference Include="..\..\src\HookRelay.Infrastructure\HookRelay.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\HookRelay.Worker\HookRelay.Worker.csproj" />
+    <ProjectReference Include="..\..\tools\HookRelay.SampleReceiver\HookRelay.SampleReceiver.csproj" />
   </ItemGroup>
 
   <ItemGroup>

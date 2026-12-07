@@ -1,12 +1,18 @@
-# HookRelay — Stage 1 & 2 HTTP requests (Visual Studio .http runner)
+# HookRelay — Stage 1–3 HTTP requests (Visual Studio .http runner)
 #
 # Prerequisites:
 # 1. Start PostgreSQL:
 #      docker compose up -d
 # 2. Configure the development admin key via user-secrets (never commit secrets):
 #      dotnet user-secrets set "Admin:ApiKey" "dev-admin-key-change-me" --project src/HookRelay.Api
-# 3. Start the API:
+# 3. Start the API (and optionally Worker + SampleReceiver for Stage 3 end-to-end delivery):
 #      dotnet run --project src/HookRelay.Api
+#      dotnet run --project src/HookRelay.Worker
+#      SampleReceiver requires SigningSecret (from POST /v1/endpoints) or AllowUnsigned=true:
+#        dotnet run --project tools/HookRelay.SampleReceiver -- --SampleReceiver:SigningSecret="whsec_..."
+#        dotnet run --project tools/HookRelay.SampleReceiver -- --SampleReceiver:AllowUnsigned=true
+#    For local SampleReceiver delivery in Development, allow HTTP + private networks in Api & Worker settings/env:
+#      Delivery__AllowHttp=true, Delivery__AllowPrivateNetworks=true
 
 @baseUrl = http://localhost:5281
 @adminKey = dev-admin-key-change-me
@@ -120,6 +126,15 @@ Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
 GET {{baseUrl}}/v1/events/{{ingestEvent.response.body.$.eventId}}
 Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
 
-### 14. Delete endpoint
+### 14. List deliveries (filtered by eventId)
+# @name listDeliveries
+GET {{baseUrl}}/v1/deliveries?eventId={{ingestEvent.response.body.$.eventId}}&limit=50
+Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
+
+### 15. Get delivery details and attempt journal
+GET {{baseUrl}}/v1/deliveries/{{listDeliveries.response.body.$.items[0].id}}
+Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
+
+### 16. Delete endpoint
 DELETE {{baseUrl}}/v1/endpoints/{{createEndpoint.response.body.$.id}}
 Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}

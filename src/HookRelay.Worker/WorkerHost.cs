@@ -1,4 +1,6 @@
 using HookRelay.Core.Options;
+using HookRelay.Infrastructure;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Options;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
@@ -33,6 +35,20 @@ public static class WorkerHost
             .AddOptionsWithValidateOnStart<WorkerOptions>()
             .BindConfiguration(WorkerOptions.SectionName)
             .ValidateDataAnnotations();
+
+        builder.Services
+            .AddOptionsWithValidateOnStart<DatabaseOptions>()
+            .BindConfiguration(DatabaseOptions.SectionName)
+            .ValidateDataAnnotations();
+
+        builder.Services
+            .AddOptionsWithValidateOnStart<DeliveryOptions>()
+            .BindConfiguration(DeliveryOptions.SectionName)
+            .ValidateDataAnnotations();
+
+        builder.Services.AddDataProtection()
+            .SetApplicationName("HookRelay");
+        builder.Services.AddHookRelayInfrastructure();
 
         builder.Services
             .AddOpenTelemetry()
@@ -79,7 +95,9 @@ public static class WorkerHost
             }
         });
 
+        builder.Services.AddSingleton<DeliveryDispatcher>();
         builder.Services.AddHostedService<HeartbeatWorker>();
+        builder.Services.AddHostedService<DeliveryDispatcherWorker>();
 
         return builder;
     }

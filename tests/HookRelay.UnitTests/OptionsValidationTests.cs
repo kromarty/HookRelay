@@ -124,6 +124,49 @@ public sealed class OptionsValidationTests
         results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.HeartbeatIntervalSeconds)));
     }
 
+    [Theory]
+    [InlineData(9)]
+    [InlineData(0)]
+    [InlineData(60_001)]
+    public void WorkerOptions_ClaimPollIntervalOutOfRange_FailsValidation(int pollIntervalMs)
+    {
+        var options = new WorkerOptions
+        {
+            ClaimPollIntervalMilliseconds = pollIntervalMs
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.ClaimPollIntervalMilliseconds)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(301)]
+    public void WorkerOptions_DatabaseReadyRetryOutOfRange_FailsValidation(int retrySeconds)
+    {
+        var options = new WorkerOptions
+        {
+            DatabaseReadyRetrySeconds = retrySeconds
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.DatabaseReadyRetrySeconds)));
+    }
+
     [Fact]
     public void DatabaseOptions_EmptyConnectionString_FailsValidation()
     {
@@ -192,6 +235,68 @@ public sealed class OptionsValidationTests
 
         isValid.ShouldBeFalse();
         results.ShouldContain(r => r.MemberNames.Contains(nameof(DeliveryOptions.LeaseSeconds)));
+    }
+
+    [Fact]
+    public void DeliveryOptions_FractionalFastBackoff_PassesValidation()
+    {
+        var options = new DeliveryOptions
+        {
+            BackoffBaseSeconds = 0.05,
+            BackoffCapSeconds = 0.5
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeTrue();
+        results.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void DeliveryOptions_BackoffCapLessThanBase_FailsValidation()
+    {
+        var options = new DeliveryOptions
+        {
+            BackoffBaseSeconds = 10.0,
+            BackoffCapSeconds = 5.0
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(DeliveryOptions.BackoffCapSeconds)));
+    }
+
+    [Theory]
+    [InlineData(63, false)]
+    [InlineData(64, true)]
+    [InlineData(1024, true)]
+    [InlineData(1025, false)]
+    public void DeliveryOptions_ResponseSnippetBytesBounds_ValidatedAgainst1024Limit(int snippetBytes, bool expectedValid)
+    {
+        var options = new DeliveryOptions
+        {
+            ResponseSnippetBytes = snippetBytes
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBe(expectedValid);
     }
 }
 

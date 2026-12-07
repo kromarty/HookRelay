@@ -144,7 +144,27 @@
 ## 6. Deliveries и журнал
 
 ### `GET /v1/deliveries`
-Фильтры: `endpointId`, `eventId`, `status` (`pending`/`in_flight`/`succeeded`/`failed`), `from`, `to`.
+Фильтры: `endpointId`, `eventId`, `status` (`pending`/`in_flight`/`succeeded`/`failed`), `from`, `to` (ISO 8601), `limit` (1..200, по умолчанию 50), `cursor`. Список возвращает краткие элементы без массива `attempts`:
+```json
+{
+  "items": [
+    {
+      "id": "0194f2c8-…",
+      "eventId": "0194f2c8-…",
+      "endpointId": "0194f2c8-…",
+      "status": "succeeded",
+      "attemptCount": 2,
+      "nextAttemptAt": null,
+      "lastStatusCode": 200,
+      "lastError": null,
+      "createdAt": "2026-11-30T12:00:00Z",
+      "completedAt": "2026-11-30T12:00:07Z",
+      "replayOf": null
+    }
+  ],
+  "nextCursor": null
+}
+```
 
 ### `GET /v1/deliveries/{id}`
 ```json
@@ -155,6 +175,8 @@
   "status": "succeeded",
   "attemptCount": 2,
   "nextAttemptAt": null,
+  "lastStatusCode": 200,
+  "lastError": null,
   "createdAt": "2026-11-30T12:00:00Z",
   "completedAt": "2026-11-30T12:00:07Z",
   "replayOf": null,

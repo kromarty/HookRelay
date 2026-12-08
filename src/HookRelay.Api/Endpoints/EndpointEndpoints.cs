@@ -1,13 +1,18 @@
+using System.Diagnostics;
 using System.Security.Claims;
 using System.Text.Json;
 using HookRelay.Api.Auth;
 using HookRelay.Api.Contracts;
 using HookRelay.Infrastructure.Services;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Net.Http.Headers;
+using HttpJsonOptions = Microsoft.AspNetCore.Http.Json.JsonOptions;
 
 namespace HookRelay.Api.Endpoints;
 
 internal static class EndpointEndpoints
 {
+    private const int MaxReplayFailedBodyBytes = 4096;
     public static IEndpointRouteBuilder MapWebhookEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/v1/endpoints")
@@ -42,6 +47,28 @@ internal static class EndpointEndpoints
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status404NotFound);
+
+        group.MapPost("/{id:guid}/rotate-secret", RotateSecretAsync)
+            .Produces<RotateEndpointSecretResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        group.MapPost("/{id:guid}/test", SendTestEventAsync)
+            .Produces<SendTestEventResponse>(StatusCodes.Status202Accepted)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        group.MapPost("/{id:guid}/replay-failed", ReplayFailedAsync)
+            .Accepts<ReplayFailedRequest>(isOptional: true, "application/json")
+            .Produces<ReplayFailedResponse>(StatusCodes.Status202Accepted)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status413PayloadTooLarge)
+            .ProducesProblem(StatusCodes.Status415UnsupportedMediaType)
+            .ProducesValidationProblem(StatusCodes.Status422UnprocessableEntity);
 
         return app;
     }
@@ -189,6 +216,150 @@ internal static class EndpointEndpoints
         }
 
         return Results.NoContent();
+    }
+
+    private static async Task<IResult> RotateSecretAsync(
+        Guid id,
+        ClaimsPrincipal user,
+        EndpointService endpointService,
+        CancellationToken cancellationToken)
+    {
+        var tenantId = user.GetTenantId();
+        var result = await endpointService.RotateSecretAsync(tenantId, id, cancellationToken);
+        if (result is null)
+        {
+            return ProblemResults.NotFound("Endpoint was not found.");
+        }
+
+        return Results.Ok(new RotateEndpointSecretResponse(
+            result.Secret,
+            result.PreviousSecretExpiresAt.ToUniversalTime()));
+    }
+
+    private static async Task<IResult> SendTestEventAsync(
+        Guid id,
+        HttpContext httpContext,
+        ClaimsPrincipal user,
+        EndpointService endpointService,
+        CancellationToken cancellationToken)
+    {
+        var traceparent = Activity.Current?.Id
+            ?? httpContext.Request.Headers[HeaderNames.TraceParent].FirstOrDefault();
+
+        var tenantId = user.GetTenantId();
+        var result = await endpointService.SendTestEventAsync(tenantId, id, traceparent, cancellationToken);
+
+        return result.Status switch
+        {
+            SendTestEventStatus.NotFound => ProblemResults.NotFound("Endpoint was not found."),
+            SendTestEventStatus.EndpointDisabled => ProblemResults.Forbidden("Endpoint is disabled."),
+            SendTestEventStatus.Succeeded => Results.Accepted(
+                $"/v1/events/{result.EventId}",
+                new SendTestEventResponse(result.EventId!.Value, result.DeliveryId!.Value)),
+            _ => throw new InvalidOperationException($"Unexpected test event status: {result.Status}.")
+        };
+    }
+
+    private static async Task<IResult> ReplayFailedAsync(
+        Guid id,
+        HttpContext httpContext,
+        ClaimsPrincipal user,
+        DeliveryReplayService replayService,
+        Microsoft.Extensions.Options.IOptions<HttpJsonOptions> jsonOptions,
+        CancellationToken cancellationToken)
+    {
+        var httpRequest = httpContext.Request;
+        var maxRequestBodyFeature = httpContext.Features.Get<IHttpMaxRequestBodySizeFeature>();
+        if (maxRequestBodyFeature is { IsReadOnly: false })
+        {
+            maxRequestBodyFeature.MaxRequestBodySize = MaxReplayFailedBodyBytes;
+        }
+
+        if (httpRequest.ContentLength > MaxReplayFailedBodyBytes)
+        {
+            return ProblemResults.PayloadTooLarge(
+                $"Request body exceeds the maximum allowed size of {MaxReplayFailedBodyBytes} bytes.");
+        }
+
+        if (httpRequest.ContentType is not null && !httpRequest.HasJsonContentType())
+        {
+            return ProblemResults.UnsupportedMediaType(
+                "The request Content-Type is not supported. Use application/json.");
+        }
+
+        using var bufferStream = new MemoryStream();
+        try
+        {
+            await using var boundedStream = new BoundedReadStream(httpRequest.Body, MaxReplayFailedBodyBytes);
+            await boundedStream.CopyToAsync(bufferStream, cancellationToken);
+        }
+        catch (RequestBodyTooLargeException)
+        {
+            return ProblemResults.PayloadTooLarge(
+                $"Request body exceeds the maximum allowed size of {MaxReplayFailedBodyBytes} bytes.");
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            return ProblemResults.PayloadTooLarge(
+                $"Request body exceeds the maximum allowed size of {MaxReplayFailedBodyBytes} bytes.");
+        }
+        catch (BadHttpRequestException)
+        {
+            return ProblemResults.BadRequest("The request body could not be read.");
+        }
+
+        DateTimeOffset? from = null;
+        DateTimeOffset? to = null;
+
+        if (bufferStream.Length > 0)
+        {
+            if (!httpRequest.HasJsonContentType())
+            {
+                return ProblemResults.UnsupportedMediaType(
+                    "The request Content-Type is not supported. Use application/json.");
+            }
+
+            var payloadBytes = bufferStream.GetBuffer().AsMemory(0, (int)bufferStream.Length);
+            try
+            {
+                using var document = JsonDocument.Parse(payloadBytes);
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    return ProblemResults.BadRequest("Request body must be a JSON object.");
+                }
+
+                var body = document.RootElement.Deserialize<ReplayFailedRequest>(jsonOptions.Value.SerializerOptions);
+                if (body is not null)
+                {
+                    from = body.From;
+                    to = body.To;
+                }
+            }
+            catch (JsonException)
+            {
+                return ProblemResults.BadRequest("Request body must be valid JSON.");
+            }
+        }
+
+        if (from.HasValue && to.HasValue && from.Value > to.Value)
+        {
+            return ProblemResults.BadRequest("Parameter 'from' must not be greater than 'to'.");
+        }
+
+        var tenantId = user.GetTenantId();
+        var result = await replayService.ReplayFailedForEndpointAsync(tenantId, id, from, to, cancellationToken);
+
+        return result.Status switch
+        {
+            ReplayOutcomeStatus.NotFound => ProblemResults.NotFound("Endpoint was not found."),
+            ReplayOutcomeStatus.EndpointDisabled => ProblemResults.Forbidden("Endpoint is disabled."),
+            ReplayOutcomeStatus.TooManyDeliveries => ProblemResults.ValidationError(new Dictionary<string, string[]>
+            {
+                ["period"] = [$"Too many failed deliveries match the filter (maximum {result.MaxAllowed} per request). Narrow the 'from'/'to' time window."]
+            }),
+            ReplayOutcomeStatus.Succeeded => Results.Accepted(value: new ReplayFailedResponse(result.Replayed)),
+            _ => throw new InvalidOperationException($"Unexpected bulk replay outcome: {result.Status}.")
+        };
     }
 
     private static bool TryParseUpdateInput(

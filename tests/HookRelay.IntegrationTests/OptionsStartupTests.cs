@@ -101,4 +101,17 @@ public sealed class OptionsStartupTests : IClassFixture<ApiFactory>
 
         Should.Throw<OptionsValidationException>(() => factory.CreateClient());
     }
+
+    [Theory]
+    [InlineData("Circuit:FailureThreshold", "0")]
+    [InlineData("Circuit:CooldownSeconds", "10")]
+    [InlineData("Circuit:MaxCooldownSeconds", "60")]
+    [InlineData("Circuit:MaxTripsBeforeDisable", "0")]
+    public void CreateClient_InvalidCircuitOptions_FailsHostStartup(string key, string value)
+    {
+        using var factory = _factory.WithWebHostBuilder(
+            builder => builder.UseSetting(key, value));
+
+        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+    }
 }

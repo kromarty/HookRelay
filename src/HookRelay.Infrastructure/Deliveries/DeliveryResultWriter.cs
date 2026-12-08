@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using HookRelay.Core.Delivery;
 using HookRelay.Core.Entities;
 using HookRelay.Core.Options;
@@ -16,9 +17,16 @@ public enum DeliveryWriteStatus
 
 public sealed partial class DeliveryResultWriter
 {
+    private static readonly Meter _meter = new("HookRelay");
+    private static readonly Counter<long> _circuitOpenedCounter = _meter.CreateCounter<long>(
+        "hookrelay.endpoints.circuit_opened",
+        unit: "{endpoints}",
+        description: "Number of times an endpoint transitioned to or re-opened circuit_open.");
+
     private readonly HookRelayDbContext _dbContext;
     private readonly BackoffCalculator _backoffCalculator;
     private readonly IOptions<DeliveryOptions> _deliveryOptions;
+    private readonly IOptions<CircuitOptions> _circuitOptions;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DeliveryResultWriter> _logger;
 
@@ -26,18 +34,21 @@ public sealed partial class DeliveryResultWriter
         HookRelayDbContext dbContext,
         BackoffCalculator backoffCalculator,
         IOptions<DeliveryOptions> deliveryOptions,
+        IOptions<CircuitOptions> circuitOptions,
         TimeProvider timeProvider,
         ILogger<DeliveryResultWriter> logger)
     {
         ArgumentNullException.ThrowIfNull(dbContext);
         ArgumentNullException.ThrowIfNull(backoffCalculator);
         ArgumentNullException.ThrowIfNull(deliveryOptions);
+        ArgumentNullException.ThrowIfNull(circuitOptions);
         ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentNullException.ThrowIfNull(logger);
 
         _dbContext = dbContext;
         _backoffCalculator = backoffCalculator;
         _deliveryOptions = deliveryOptions;
+        _circuitOptions = circuitOptions;
         _timeProvider = timeProvider;
         _logger = logger;
     }
@@ -52,15 +63,17 @@ public sealed partial class DeliveryResultWriter
         ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
         ArgumentNullException.ThrowIfNull(attemptResult);
 
-        var options = _deliveryOptions.Value;
+        var deliveryOptions = _deliveryOptions.Value;
+        var circuitOptions = _circuitOptions.Value;
         var now = _timeProvider.GetUtcNow();
+        var isSuccess = attemptResult.Outcome == DeliveryOutcomeKind.Success;
 
         DeliveryStatus nextStatus;
         DateTimeOffset? completedAt;
         DateTimeOffset? nextAttemptAt;
         string? lastError;
 
-        if (attemptResult.Outcome == DeliveryOutcomeKind.Success)
+        if (isSuccess)
         {
             nextStatus = DeliveryStatus.Succeeded;
             completedAt = now;
@@ -75,7 +88,7 @@ public sealed partial class DeliveryResultWriter
                     ? $"HTTP {attemptResult.StatusCode.Value}"
                     : "Delivery failed."));
 
-            if (delivery.AttemptCount >= options.MaxAttempts)
+            if (delivery.AttemptCount >= deliveryOptions.MaxAttempts)
             {
                 nextStatus = DeliveryStatus.Failed;
                 completedAt = now;
@@ -85,30 +98,88 @@ public sealed partial class DeliveryResultWriter
             {
                 nextStatus = DeliveryStatus.Pending;
                 completedAt = null;
-                nextAttemptAt = _backoffCalculator.CalculateNextAttemptAt(delivery.AttemptCount, options);
+                var backoffNextAttemptAt = _backoffCalculator.CalculateNextAttemptAt(
+                    delivery.AttemptCount,
+                    deliveryOptions);
+                nextAttemptAt = RetryAfterPolicy.ApplyRetryAfter(
+                    now,
+                    backoffNextAttemptAt,
+                    attemptResult.StatusCode,
+                    attemptResult.RetryAfterDelay,
+                    deliveryOptions);
             }
         }
 
         await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
 
         // Lock endpoints before deliveries to match EndpointService.DeleteEndpointAsync and prevent 40P01 deadlocks.
-        var updatedEndpoints = attemptResult.Outcome == DeliveryOutcomeKind.Success
-            ? await _dbContext.Endpoints
-                .Where(e => e.Id == delivery.EndpointId && e.DeletedAt == null)
-                .ExecuteUpdateAsync(
-                    setters => setters.SetProperty(e => e.ConsecutiveFailures, 0),
-                    cancellationToken)
-            : await _dbContext.Endpoints
-                .Where(e => e.Id == delivery.EndpointId && e.DeletedAt == null)
-                .ExecuteUpdateAsync(
-                    setters => setters.SetProperty(e => e.ConsecutiveFailures, e => e.ConsecutiveFailures + 1),
-                    cancellationToken);
+        var endpointSnapshot = await _dbContext.Endpoints
+            .FromSqlInterpolated(
+                $"""
+                SELECT *
+                FROM endpoints
+                WHERE id = {delivery.EndpointId}
+                  AND deleted_at IS NULL
+                FOR UPDATE
+                """)
+            .AsNoTracking()
+            .Select(e => new CircuitBreakerSnapshot(
+                e.Status,
+                e.ConsecutiveFailures,
+                e.CircuitOpenUntil,
+                e.CircuitTrips,
+                e.ProbeLockedUntil,
+                e.DisabledReason))
+            .SingleOrDefaultAsync(cancellationToken);
 
-        if (updatedEndpoints == 0)
+        if (endpointSnapshot is null)
         {
             await transaction.RollbackAsync(cancellationToken);
             LogLeaseLost(_logger, delivery.DeliveryId, workerId, delivery.AttemptCount);
             return DeliveryWriteStatus.LeaseLost;
+        }
+
+        var isActiveProbe = delivery.ProbeLockedUntil.HasValue
+            && endpointSnapshot.Status == EndpointStatus.CircuitOpen
+            && endpointSnapshot.ProbeLockedUntil == delivery.ProbeLockedUntil.Value;
+
+        var transition = CircuitBreakerPolicy.Evaluate(
+            endpointSnapshot,
+            isSuccess,
+            attemptResult.StatusCode,
+            isActiveProbe,
+            now,
+            circuitOptions);
+
+        var endpointStateChanged =
+            transition.Status != endpointSnapshot.Status
+            || transition.ConsecutiveFailures != endpointSnapshot.ConsecutiveFailures
+            || transition.CircuitOpenUntil != endpointSnapshot.CircuitOpenUntil
+            || transition.CircuitTrips != endpointSnapshot.CircuitTrips
+            || transition.ProbeLockedUntil != endpointSnapshot.ProbeLockedUntil
+            || !string.Equals(transition.DisabledReason, endpointSnapshot.DisabledReason, StringComparison.Ordinal);
+
+        if (endpointStateChanged)
+        {
+            var updatedEndpoints = await _dbContext.Endpoints
+                .Where(e => e.Id == delivery.EndpointId && e.DeletedAt == null)
+                .ExecuteUpdateAsync(
+                    setters => setters
+                        .SetProperty(e => e.Status, transition.Status)
+                        .SetProperty(e => e.ConsecutiveFailures, transition.ConsecutiveFailures)
+                        .SetProperty(e => e.CircuitOpenUntil, transition.CircuitOpenUntil)
+                        .SetProperty(e => e.CircuitTrips, transition.CircuitTrips)
+                        .SetProperty(e => e.ProbeLockedUntil, transition.ProbeLockedUntil)
+                        .SetProperty(e => e.DisabledReason, transition.DisabledReason)
+                        .SetProperty(e => e.UpdatedAt, now),
+                    cancellationToken);
+
+            if (updatedEndpoints == 0)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                LogLeaseLost(_logger, delivery.DeliveryId, workerId, delivery.AttemptCount);
+                return DeliveryWriteStatus.LeaseLost;
+            }
         }
 
         // Fencing check includes AttemptCount so a stalled task on the same worker cannot overwrite a reclaimed attempt.
@@ -152,6 +223,24 @@ public sealed partial class DeliveryResultWriter
 
         await transaction.CommitAsync(cancellationToken);
 
+        if (transition.CircuitOpened)
+        {
+            _circuitOpenedCounter.Add(1);
+            LogCircuitOpened(
+                _logger,
+                delivery.EndpointId,
+                transition.CircuitTrips,
+                transition.CircuitOpenUntil!.Value);
+        }
+
+        if (transition.EndpointDisabled)
+        {
+            LogEndpointAutoDisabled(
+                _logger,
+                delivery.EndpointId,
+                transition.DisabledReason ?? "unknown");
+        }
+
         if (nextStatus == DeliveryStatus.Failed)
         {
             LogDeliveryMovedToDeadLetter(_logger, delivery.DeliveryId, delivery.EndpointId, delivery.AttemptCount);
@@ -177,4 +266,21 @@ public sealed partial class DeliveryResultWriter
         Guid deliveryId,
         Guid endpointId,
         int attemptCount);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Circuit opened for endpoint {EndpointId} (trips={CircuitTrips}, openUntil={CircuitOpenUntil})")]
+    private static partial void LogCircuitOpened(
+        ILogger logger,
+        Guid endpointId,
+        int circuitTrips,
+        DateTimeOffset circuitOpenUntil);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Endpoint {EndpointId} automatically disabled with reason {DisabledReason}")]
+    private static partial void LogEndpointAutoDisabled(
+        ILogger logger,
+        Guid endpointId,
+        string disabledReason);
 }

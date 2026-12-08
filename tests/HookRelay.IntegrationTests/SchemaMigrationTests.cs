@@ -62,14 +62,24 @@ public sealed class SchemaMigrationTests
         indexes.Keys.ShouldContain("ux_api_keys_key_hash");
         indexes.Keys.ShouldContain("ux_events_tenant_idempotency_key");
         indexes.Keys.ShouldContain("ix_deliveries_due");
+        indexes.Keys.ShouldContain("ix_deliveries_endpoint_due");
         indexes.Keys.ShouldContain("ix_deliveries_inflight_lease");
         indexes.Keys.ShouldContain("ix_deliveries_tenant_created");
         indexes.Keys.ShouldContain("ix_deliveries_endpoint");
+        indexes.Keys.ShouldContain("ix_deliveries_retention");
+        indexes.Keys.ShouldContain("ix_events_created_at");
+        indexes.Keys.ShouldContain("ix_endpoints_circuit_open");
 
         indexes["ux_events_tenant_idempotency_key"].ShouldContain("WHERE (idempotency_key IS NOT NULL)");
         indexes["ix_deliveries_due"].ShouldContain("pending");
         indexes["ix_deliveries_due"].ShouldContain("in_flight");
+        indexes["ix_deliveries_endpoint_due"].ShouldContain("pending");
+        indexes["ix_deliveries_endpoint_due"].ShouldContain("in_flight");
         indexes["ix_deliveries_inflight_lease"].ShouldContain("in_flight");
+        indexes["ix_deliveries_retention"].ShouldContain("succeeded");
+        indexes["ix_deliveries_retention"].ShouldContain("failed");
+        indexes["ix_endpoints_circuit_open"].ShouldContain("circuit_open");
+        indexes["ix_endpoints_circuit_open"].ShouldContain("deleted_at IS NULL");
     }
 }
 

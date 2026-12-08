@@ -39,6 +39,9 @@ public sealed class DeliveryOptions : IValidatableObject
     [Range(1024, 10_485_760)]
     public int MaxPayloadBytes { get; set; } = 262_144;
 
+    [Range(1, 100_000)]
+    public int MaxBulkReplayCount { get; set; } = 1000;
+
     public bool AllowHttp { get; set; }
 
     public bool AllowPrivateNetworks { get; set; }

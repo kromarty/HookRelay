@@ -155,9 +155,17 @@ namespace HookRelay.Infrastructure.Persistence.Migrations
                     b.HasIndex("ReplayOf")
                         .HasDatabaseName("ix_deliveries_replay_of");
 
+                    b.HasIndex("CreatedAt", "Id")
+                        .HasDatabaseName("ix_deliveries_retention")
+                        .HasFilter("status IN ('succeeded','failed')");
+
                     b.HasIndex("EndpointId", "Id")
                         .IsDescending(false, true)
                         .HasDatabaseName("ix_deliveries_endpoint");
+
+                    b.HasIndex("EndpointId", "NextAttemptAt")
+                        .HasDatabaseName("ix_deliveries_endpoint_due")
+                        .HasFilter("status IN ('pending','in_flight')");
 
                     b.HasIndex("TenantId", "Id")
                         .IsDescending(false, true)
@@ -318,6 +326,10 @@ namespace HookRelay.Infrastructure.Persistence.Migrations
                     b.HasKey("Id")
                         .HasName("pk_endpoints");
 
+                    b.HasIndex("CircuitOpenUntil")
+                        .HasDatabaseName("ix_endpoints_circuit_open")
+                        .HasFilter("status = 'circuit_open' AND deleted_at IS NULL");
+
                     b.HasIndex("TenantId", "Id")
                         .IsDescending(false, true)
                         .HasDatabaseName("ix_endpoints_tenant_created");
@@ -362,6 +374,9 @@ namespace HookRelay.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id")
                         .HasName("pk_events");
+
+                    b.HasIndex("CreatedAt", "Id")
+                        .HasDatabaseName("ix_events_created_at");
 
                     b.HasIndex("TenantId", "Id")
                         .IsDescending(false, true)

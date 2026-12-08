@@ -1,3 +1,5 @@
+using HookRelay.Core.Entities;
+
 namespace HookRelay.Infrastructure.Deliveries;
 
 public sealed record ClaimedDeliveryRow(
@@ -5,7 +7,8 @@ public sealed record ClaimedDeliveryRow(
     Guid TenantId,
     Guid EventId,
     Guid EndpointId,
-    int AttemptCount);
+    int AttemptCount,
+    DateTimeOffset LockedUntil);
 
 public sealed record ClaimedDelivery(
     Guid DeliveryId,
@@ -19,4 +22,9 @@ public sealed record ClaimedDelivery(
     DateTimeOffset EventCreatedAt,
     string? Traceparent,
     IReadOnlyList<string> SigningSecrets,
-    string? PreparationError = null);
+    string? PreparationError = null,
+    int MaxConcurrency = WebhookEndpoint.DefaultMaxConcurrency,
+    DateTimeOffset? ProbeLockedUntil = null)
+{
+    public bool IsProbe => ProbeLockedUntil.HasValue;
+}

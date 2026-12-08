@@ -65,9 +65,12 @@ deploy/                      Grafana provisioning, Dockerfile'ы (этап 5)
 **deliveries**: `id`, `tenant_id`, `event_id`, `endpoint_id`, `status` (`pending` | `in_flight` | `succeeded` | `failed`), `attempt_count`, `next_attempt_at`, `locked_by`, `locked_until`, `last_status_code`, `last_error`, `replay_of` (nullable), `created_at`, `completed_at`.
 Индексы:
 - `ix_deliveries_due (next_attempt_at) WHERE status IN ('pending','in_flight')` — для claim;
+- `ix_deliveries_endpoint_due (endpoint_id, next_attempt_at) WHERE status IN ('pending','in_flight')` — для `LATERAL`-выборки по endpoint и проверки очереди при half-open probe;
 - `ix_deliveries_inflight_lease (locked_until) WHERE status = 'in_flight'` — для поиска просроченных lease;
-- `ix_deliveries_tenant_created (tenant_id, id DESC)` и `ix_deliveries_endpoint (endpoint_id, id DESC)` — для журнала.
-Планы запросов проверяются через `EXPLAIN (ANALYZE, BUFFERS)` на этапе 6.
+- `ix_deliveries_tenant_created (tenant_id, id DESC)` и `ix_deliveries_endpoint (endpoint_id, id DESC)` — для журнала;
+- `ix_deliveries_retention (created_at, id) WHERE status IN ('succeeded','failed')` и `events.ix_events_created_at (created_at, id)` — для пакетной очистки retention без полного сканирования таблиц.
+
+Для `endpoints` дополнительно поддерживается частичный индекс `ix_endpoints_circuit_open (circuit_open_until) WHERE status = 'circuit_open' AND deleted_at IS NULL` для быстрого поиска кандидатов на half-open пробу. Планы запросов проверяются через `EXPLAIN (ANALYZE, BUFFERS)` на этапе 6.
 
 **delivery_attempts**: `id`, `delivery_id`, `attempt_no`, `started_at`, `duration_ms`, `status_code` (nullable), `error` (nullable), `response_snippet` (nullable, ≤ 1 KB).
 
@@ -103,28 +106,57 @@ stateDiagram-v2
 Claimer loop ──► Channel<ClaimedDelivery> (bounded) ──► N sender-задач ──► ResultWriter
 ```
 
-- **Claimer** периодически (и сразу, если канал почти пуст) забирает пачку deliveries SQL-запросом ниже. Брать новую пачку можно только когда в канале есть место (backpressure).
-- **Канал** ограничен: `capacity = ClaimBatchSize * 2`.
-- **Sender** (`SenderConcurrency` задач): ограничение параллелизма на endpoint (`SemaphoreSlim` на endpoint в пределах процесса), подпись, `HttpClient`, таймаут, чтение ограниченного фрагмента ответа.
-- **ResultWriter** в одной транзакции: обновляет delivery, добавляет запись в `delivery_attempts`, обновляет здоровье endpoint'а. Обновление delivery условное: `WHERE id = @id AND locked_by = @worker AND status = 'in_flight'`. Если затронуто 0 строк, значит lease потерян и delivery забрал другой воркер: результат отбрасывается, увеличивается метрика `hookrelay.lease.lost`.
+- **Claimer** периодически (и сразу, если канал почти пуст) забирает пачку deliveries SQL-запросом ниже и с периодичностью `Worker:ProbePollIntervalMilliseconds` запускает шаг half-open probe под зарезервированные слоты канала. Брать новую пачку можно только когда в канале есть место (backpressure); слот канала освобождается после завершения обработки доставки.
+- **Канал** ограничен: `capacity = max(ClaimBatchSize * 2, SenderConcurrency)`.
+- **Sender** (`SenderConcurrency` задач): динамическое ограничение параллелизма на endpoint (`EndpointConcurrencyLimiter` в пределах процесса воркера, согласованное с admission control в `ClaimSql`), подпись, `HttpClient` с SSRF `ConnectCallback`, таймаут, чтение ограниченного фрагмента ответа.
+- **ResultWriter** в одной транзакции (блокировка `endpoints` → `deliveries` → `delivery_attempts`): обновляет здоровье endpoint'а по правилам [ADR-0004](adr/0004-circuit-breaker.md), условно обновляет delivery по `locked_by` и `attempt_count` (fencing) и добавляет запись в `delivery_attempts`. Если затронуто 0 строк, значит lease потерян и delivery забрал другой воркер: транзакция откатывается, результат отбрасывается, увеличивается метрика `hookrelay.lease.lost`.
 - **Lease не продлевается**: `LeaseSeconds` (60) заметно больше таймаута попытки (10) плюс запись результата. Простота важнее; ограничение описано в ADR-0001.
 
 ### Claim-запрос
 
 ```sql
-WITH due AS (
-    SELECT d.id
-    FROM deliveries d
-    JOIN endpoints e ON e.id = d.endpoint_id
-    WHERE (
-            (d.status = 'pending'   AND d.next_attempt_at <= now())
-         OR (d.status = 'in_flight' AND d.locked_until   <  now())
-          )
-      AND e.status = 'active'
+WITH worker_load AS (
+    SELECT endpoint_id, in_worker
+    FROM unnest(@in_flight_endpoint_ids, @in_flight_counts) AS w(endpoint_id, in_worker)
+),
+due_endpoints AS (
+    SELECT e.id,
+           e.max_concurrency - COALESCE(w.in_worker, 0) AS allowance,
+           oldest.min_next_attempt_at
+    FROM endpoints e
+    LEFT JOIN worker_load w ON w.endpoint_id = e.id
+    CROSS JOIN LATERAL (
+        SELECT d0.next_attempt_at AS min_next_attempt_at
+        FROM deliveries d0
+        WHERE d0.endpoint_id = e.id
+          AND (
+                (d0.status = 'pending'   AND d0.next_attempt_at <= @now)
+             OR (d0.status = 'in_flight' AND d0.locked_until    <  now() AND d0.attempt_count < @max_attempts)
+              )
+        ORDER BY d0.next_attempt_at
+        LIMIT 1
+    ) oldest
+    WHERE e.status = 'active'
       AND e.deleted_at IS NULL
-    ORDER BY d.next_attempt_at
+      AND e.max_concurrency > COALESCE(w.in_worker, 0)
+    ORDER BY oldest.min_next_attempt_at
+),
+due AS (
+    SELECT picked.id
+    FROM due_endpoints de
+    CROSS JOIN LATERAL (
+        SELECT d1.id
+        FROM deliveries d1
+        WHERE d1.endpoint_id = de.id
+          AND (
+                (d1.status = 'pending'   AND d1.next_attempt_at <= @now)
+             OR (d1.status = 'in_flight' AND d1.locked_until    <  now() AND d1.attempt_count < @max_attempts)
+              )
+        ORDER BY d1.next_attempt_at
+        LIMIT LEAST(de.allowance, @batch)
+        FOR UPDATE OF d1 SKIP LOCKED
+    ) picked
     LIMIT @batch
-    FOR UPDATE OF d SKIP LOCKED
 )
 UPDATE deliveries d
 SET status        = 'in_flight',
@@ -133,14 +165,15 @@ SET status        = 'in_flight',
     attempt_count = d.attempt_count + 1
 FROM due
 WHERE d.id = due.id
-RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count;
+RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until;
 ```
 
 Что здесь важно и что проверяет ревьюер:
 
-- скобки вокруг `OR` — без них фильтр `e.status` применяется неверно;
-- `FOR UPDATE OF d SKIP LOCKED` блокирует только строки `deliveries` и пропускает уже занятые другим воркером;
-- время берётся из БД (`now()`), а не с часов воркера, поэтому рассинхрон часов не ломает lease;
+- скобки вокруг `OR` — без них фильтр по `d1.endpoint_id` и статусам применяется неверно;
+- разделение сортировки кандидатов и блокировки строк: CTE `due_endpoints` сортирует подходящие endpoint'ы по времени их старейшей готовой доставки без блокировок (и без `LIMIT`), а CTE `due` берёт `FOR UPDATE OF d1 SKIP LOCKED` под верхним `LIMIT @batch` без внешней сортировки — PostgreSQL останавливает `LockRows` ровно на `@batch` строках, исключая избыточные блокировки и голодание параллельных воркеров при множестве активных endpoint'ов;
+- `attempt_count < @max_attempts` в ветке просроченных `in_flight` гарантирует, что «ядовитые» доставки не перезахватываются сверх `MaxAttempts`, а переводятся в `failed` (`lease_expired_max_attempts`);
+- время для коротких lease (`locked_until`) берётся строго из БД (`now()`), а время расписания (`next_attempt_at`) — через `@now` из `TimeProvider` (сохраняется защита от рассинхрона часов по ADR-0001 и детерминированное тестирование с `FakeTimeProvider` по [ADR-0004](adr/0004-circuit-breaker.md));
 - endpoint'ы в `circuit_open` и `disabled` в выборку не попадают (их deliveries ждут);
 - нужен тест: два воркера и 1000 deliveries, у каждой ровно одна попытка при всегда успешном получателе.
 
@@ -161,10 +194,10 @@ RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count;
 
 Состояние хранится в БД (`endpoints`), поэтому общее для всех воркеров.
 
-- `consecutive_failures >= FailureThreshold` → `status = 'circuit_open'`, `circuit_open_until = now() + cooldown`, `circuit_trips++`. Cooldown удваивается с каждым срабатыванием до `MaxCooldownSeconds`.
-- Deliveries такого endpoint'а в claim не попадают.
-- **Half-open:** отдельный шаг воркера («probe») раз в несколько секунд ищет endpoint'ы в `circuit_open` с истёкшим `circuit_open_until`. Воркер атомарно захватывает probe (`UPDATE ... SET probe_locked_until = ... WHERE ... AND (probe_locked_until IS NULL OR probe_locked_until < now())`) и берёт ровно **одну** delivery этого endpoint'а. Успех → `active`, `consecutive_failures = 0`, `circuit_trips = 0`. Неуспех → снова `circuit_open` с увеличенным cooldown.
-- Подробное проектирование half-open фиксируется агентом в `ADR-0004` до начала реализации (этап 4) и согласуется с владельцем.
+- `consecutive_failures >= FailureThreshold` при `status = 'active'` → `status = 'circuit_open'`, `circuit_trips = 1`, `circuit_open_until = @now + cooldown(1)`. Cooldown удваивается с каждым срабатыванием (`300 → 600 → 1200 → 2400 → 3600 с`) до `MaxCooldownSeconds`. Когда без успеха завершаются все `MaxTripsBeforeDisable` (5) открытий и проб (`nextTrips > MaxTripsBeforeDisable`), endpoint переходит в `disabled` (`disabled_reason = 'circuit_broken'`). Ожидающие доставки при `disabled` остаются в `pending`.
+- Deliveries endpoint'а в `circuit_open` и `disabled` в обычный claim не попадают.
+- **Half-open:** шаг probe в цикле Claimer ищет endpoint'ы в `circuit_open` с `circuit_open_until <= @now` (`TimeProvider`) и свободным `probe_locked_until` (`now()` БД). Воркер атомарно захватывает probe (`endpoints` `FOR UPDATE OF e SKIP LOCKED` → `JOIN LATERAL ... LIMIT 1 FOR UPDATE OF d SKIP LOCKED` → `probe_locked_until = d.locked_until = now() + lease`), получая ровно **одну** delivery и общий транзакционный fencing-токен `probe_locked_until`.
+- **Защита от гонок переходов:** только активная half-open проба (совпадение `probe_locked_until` в `endpoints` и `ClaimedDelivery`) переводит `circuit_open → active` по `2xx` или удваивает cooldown при ошибке; запоздавшие до-аварийные `2xx` или ошибки in-flight запросов не отменяют cooldown и не накручивают `circuit_trips`. Подробное проектирование зафиксировано в [ADR-0004](adr/0004-circuit-breaker.md).
 
 ## 9. Подпись
 

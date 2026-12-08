@@ -265,5 +265,72 @@ public sealed class TenantIsolationTests : IAsyncLifetime
         pageB!.Items.ShouldNotContain(d => d.Id == deliveryAId);
         pageB.Items.ShouldContain(d => d.EventId == eventBResult!.EventId);
     }
+
+    [Fact]
+    public async Task StageFourEndpoints_ForeignTenantResource_ReturnsNotFoundWithoutMutatingState()
+    {
+        using var clientA = _fixture.Factory.CreateClient();
+        using var clientB = _fixture.Factory.CreateClient();
+
+        var tenantA = await TestApiHelpers.CreateTenantAsync(clientA, "Tenant A S4");
+        var tenantB = await TestApiHelpers.CreateTenantAsync(clientB, "Tenant B S4");
+
+        clientA.AuthorizeWithBearer(tenantA.ApiKey.Secret);
+        clientB.AuthorizeWithBearer(tenantB.ApiKey.Secret);
+
+        using var epResp = await clientA.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/hooks/a", "A", ["*"], 8, true));
+        var endpointA = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        var now = DateTimeOffset.UtcNow;
+        var eventId = Guid.CreateVersion7(now);
+        var deliveryId = Guid.CreateVersion7(now);
+
+        await using (var scope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            db.Events.Add(new WebhookEvent
+            {
+                Id = eventId,
+                TenantId = tenantA.Id,
+                EventType = "order.failed",
+                Payload = """{"id":1}""",
+                CreatedAt = now
+            });
+            db.Deliveries.Add(new Delivery
+            {
+                Id = deliveryId,
+                TenantId = tenantA.Id,
+                EventId = eventId,
+                EndpointId = endpointA.Id,
+                Status = DeliveryStatus.Failed,
+                AttemptCount = 8,
+                CreatedAt = now,
+                CompletedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var replayForeign = await clientB.PostAsync(new Uri($"/v1/deliveries/{deliveryId}/replay", UriKind.Relative), null);
+        replayForeign.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        using var rotateForeign = await clientB.PostAsync(new Uri($"/v1/endpoints/{endpointA.Id}/rotate-secret", UriKind.Relative), null);
+        rotateForeign.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        using var testForeign = await clientB.PostAsync(new Uri($"/v1/endpoints/{endpointA.Id}/test", UriKind.Relative), null);
+        testForeign.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        using var bulkReplayForeign = await clientB.PostAsync(new Uri($"/v1/endpoints/{endpointA.Id}/replay-failed", UriKind.Relative), null);
+        bulkReplayForeign.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        await using (var verifyScope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            (await db.Deliveries.CountAsync(d => d.TenantId == tenantA.Id)).ShouldBe(1);
+            var ep = await db.Endpoints.AsNoTracking().SingleAsync(e => e.Id == endpointA.Id);
+            ep.PreviousSecretProtected.ShouldBeNull();
+        }
+    }
 }
 

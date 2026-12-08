@@ -1,4 +1,4 @@
-# HookRelay — Stage 1–3 HTTP requests (Visual Studio .http runner)
+# HookRelay — Stage 1–4 HTTP requests (Visual Studio .http runner)
 #
 # Prerequisites:
 # 1. Start PostgreSQL:
@@ -135,6 +135,28 @@ Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
 GET {{baseUrl}}/v1/deliveries/{{listDeliveries.response.body.$.items[0].id}}
 Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
 
-### 16. Delete endpoint
+### 16. Replay a completed delivery
+POST {{baseUrl}}/v1/deliveries/{{listDeliveries.response.body.$.items[0].id}}/replay
+Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
+
+### 17. Rotate endpoint signing secret (previous secret stays valid for 24h)
+POST {{baseUrl}}/v1/endpoints/{{createEndpoint.response.body.$.id}}/rotate-secret
+Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
+
+### 18. Send a test ping event (hookrelay.ping) to the endpoint
+POST {{baseUrl}}/v1/endpoints/{{createEndpoint.response.body.$.id}}/test
+Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
+
+### 19. Bulk replay failed deliveries for the endpoint
+POST {{baseUrl}}/v1/endpoints/{{createEndpoint.response.body.$.id}}/replay-failed
+Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}
+Content-Type: application/json
+
+{
+  "from": "2026-01-01T00:00:00Z",
+  "to": "2027-01-01T00:00:00Z"
+}
+
+### 20. Delete endpoint
 DELETE {{baseUrl}}/v1/endpoints/{{createEndpoint.response.body.$.id}}
 Authorization: Bearer {{createTenant.response.body.$.apiKey.secret}}

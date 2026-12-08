@@ -1,6 +1,20 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
+using HookRelay.Infrastructure.Deliveries;
+using HookRelay.Verification;
+using HookRelay.Worker;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using HookRelay.Api.Contracts;
 using HookRelay.Core.Entities;
 using HookRelay.Core.Security;
@@ -11,6 +25,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
+using Serilog;
 using Shouldly;
 
 namespace HookRelay.IntegrationTests;
@@ -557,6 +572,490 @@ public sealed class EndpointEndpointsTests : IAsyncLifetime
             }
 
             return [IPAddress.Parse("93.184.216.34")];
+        }
+    }
+
+    [Fact]
+    public async Task RotateSecret_KeepsPreviousSecretValidFor24HoursThenExpiresAndNeverLogsSecrets()
+    {
+        var start = new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new FakeTimeProvider(start);
+        var capturedSignatures = new ConcurrentQueue<(string DeliveryId, string Timestamp, byte[] Body, string Signature)>();
+
+        var recBuilder = WebApplication.CreateBuilder();
+        recBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+        recBuilder.Logging.ClearProviders();
+        var receiverApp = recBuilder.Build();
+        receiverApp.MapPost("/hook", async ctx =>
+        {
+            using var ms = new MemoryStream();
+            await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+            capturedSignatures.Enqueue((
+                ctx.Request.Headers[HookRelayHeaders.Id].ToString(),
+                ctx.Request.Headers[HookRelayHeaders.Timestamp].ToString(),
+                ms.ToArray(),
+                ctx.Request.Headers[HookRelayHeaders.Signature].ToString()));
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+        });
+        await receiverApp.StartAsync();
+        await using var receiverScope = receiverApp;
+
+        var webhookUri = new Uri(new Uri(receiverApp.Services
+            .GetRequiredService<IServer>()
+            .Features
+            .Get<IServerAddressesFeature>()!
+            .Addresses
+            .Single()), "/hook");
+
+        using var apiFactory = _fixture.Factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("Delivery:AllowHttp", "true");
+            b.UseSetting("Delivery:AllowPrivateNetworks", "true");
+            b.ConfigureServices(s =>
+            {
+                s.RemoveAll<TimeProvider>();
+                s.AddSingleton<TimeProvider>(timeProvider);
+            });
+        });
+
+        using var client = apiFactory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Rotate Secret Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(webhookUri.ToString(), "Rotate EP", ["*"], 8, true));
+        var endpoint = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        using var rotateResp = await client.PostAsync(
+            new Uri($"/v1/endpoints/{endpoint.Id}/rotate-secret", UriKind.Relative),
+            null);
+        rotateResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var rotated = (await rotateResp.Content.ReadFromJsonAsync<RotateEndpointSecretResponse>())!;
+        rotated.Secret.ShouldStartWith("whsec_");
+        rotated.Secret.ShouldNotBe(endpoint.Secret);
+        rotated.PreviousSecretExpiresAt.ShouldBe(start.AddHours(24));
+
+        var workerLogSink = new TestLogSink();
+        var workerBuilder = WorkerHost.CreateBuilder();
+        workerBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = _fixture.ConnectionString,
+            ["Delivery:AllowHttp"] = "true",
+            ["Delivery:AllowPrivateNetworks"] = "true"
+        });
+        workerBuilder.Services.RemoveAll<TimeProvider>();
+        workerBuilder.Services.AddSingleton<TimeProvider>(timeProvider);
+        workerBuilder.Services.RemoveAll<ILoggerFactory>();
+        workerBuilder.Services.RemoveAll<ILoggerProvider>();
+        workerBuilder.Services.AddSerilog(
+            (_, loggerConfiguration) => loggerConfiguration
+                .MinimumLevel.Debug()
+                .Enrich.FromLogContext()
+                .WriteTo.Sink(workerLogSink),
+            preserveStaticLogger: true);
+        using var workerHost = workerBuilder.Build();
+
+        // Within 24h window: dual signature verifies against BOTH old and new secrets.
+        using var ev1Resp = await client.PostAsJsonAsync("/v1/events", new { eventType = "secret.within", payload = new { n = 1 } });
+        ev1Resp.EnsureSuccessStatusCode();
+
+        await using (var scope1 = workerHost.Services.CreateAsyncScope())
+        {
+            var claimer = scope1.ServiceProvider.GetRequiredService<DeliveryClaimer>();
+            var sender = scope1.ServiceProvider.GetRequiredService<WebhookSender>();
+            var writer = scope1.ServiceProvider.GetRequiredService<DeliveryResultWriter>();
+
+            var item = (await claimer.ClaimBatchAsync("rot-worker", 10)).ShouldHaveSingleItem();
+            var res = await sender.SendAsync(item);
+            res.Outcome.ShouldBe(DeliveryOutcomeKind.Success);
+            await writer.WriteResultAsync(item, "rot-worker", res);
+        }
+
+        capturedSignatures.TryDequeue(out var sig1).ShouldBeTrue();
+        sig1.Signature.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length.ShouldBe(2);
+        WebhookVerifier.Verify(rotated.Secret, sig1.DeliveryId, sig1.Timestamp, sig1.Body, sig1.Signature, timeProvider: timeProvider).ShouldBeTrue();
+        WebhookVerifier.Verify(endpoint.Secret, sig1.DeliveryId, sig1.Timestamp, sig1.Body, sig1.Signature, timeProvider: timeProvider).ShouldBeTrue();
+
+        // Advance past 24h expiry -> only new secret is included in signatures.
+        timeProvider.Advance(TimeSpan.FromHours(24).Add(TimeSpan.FromSeconds(1)));
+
+        using var ev2Resp = await client.PostAsJsonAsync("/v1/events", new { eventType = "secret.expired", payload = new { n = 2 } });
+        ev2Resp.EnsureSuccessStatusCode();
+
+        await using (var scope2 = workerHost.Services.CreateAsyncScope())
+        {
+            var claimer = scope2.ServiceProvider.GetRequiredService<DeliveryClaimer>();
+            var sender = scope2.ServiceProvider.GetRequiredService<WebhookSender>();
+            var writer = scope2.ServiceProvider.GetRequiredService<DeliveryResultWriter>();
+
+            var item = (await claimer.ClaimBatchAsync("rot-worker", 10)).ShouldHaveSingleItem();
+            var res = await sender.SendAsync(item);
+            res.Outcome.ShouldBe(DeliveryOutcomeKind.Success);
+            await writer.WriteResultAsync(item, "rot-worker", res);
+        }
+
+        capturedSignatures.TryDequeue(out var sig2).ShouldBeTrue();
+        sig2.Signature.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length.ShouldBe(1);
+        WebhookVerifier.Verify(rotated.Secret, sig2.DeliveryId, sig2.Timestamp, sig2.Body, sig2.Signature, timeProvider: timeProvider).ShouldBeTrue();
+        WebhookVerifier.Verify(endpoint.Secret, sig2.DeliveryId, sig2.Timestamp, sig2.Body, sig2.Signature, timeProvider: timeProvider).ShouldBeFalse();
+
+        // Ensure neither old nor new secret nor signatures leaked into API or Worker logs.
+        foreach (var entry in _fixture.Factory.LogSink.Entries)
+        {
+            entry.ShouldNotContain(endpoint.Secret);
+            entry.ShouldNotContain(rotated.Secret);
+            entry.ShouldNotContain("whsec_");
+        }
+
+        workerLogSink.Entries.ShouldNotBeEmpty();
+        foreach (var entry in workerLogSink.Entries)
+        {
+            entry.ShouldNotContain(endpoint.Secret);
+            entry.ShouldNotContain(rotated.Secret);
+            entry.ShouldNotContain("whsec_");
+            entry.ShouldNotContain("v1=");
+        }
+    }
+
+    [Fact]
+    public async Task SendTestEvent_ActiveEndpoint_DeliversPingOnlyToTargetEndpointAndChecksDisabledDeleted()
+    {
+        var targetReceived = new ConcurrentQueue<(string EventType, byte[] Body)>();
+        var otherReceivedCount = 0;
+
+        var recBuilder = WebApplication.CreateBuilder();
+        recBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+        recBuilder.Logging.ClearProviders();
+        var receiverApp = recBuilder.Build();
+        receiverApp.MapPost("/target", async ctx =>
+        {
+            using var ms = new MemoryStream();
+            await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+            using var doc = JsonDocument.Parse(ms.ToArray());
+            targetReceived.Enqueue((doc.RootElement.GetProperty("type").GetString()!, ms.ToArray()));
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+        });
+        receiverApp.MapPost("/other", () =>
+        {
+            Interlocked.Increment(ref otherReceivedCount);
+            return Results.Ok();
+        });
+        await receiverApp.StartAsync();
+        await using var receiverScope = receiverApp;
+
+        var baseUri = new Uri(receiverApp.Services
+            .GetRequiredService<IServer>()
+            .Features
+            .Get<IServerAddressesFeature>()!
+            .Addresses
+            .Single());
+
+        using var apiFactory = _fixture.Factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("Delivery:AllowHttp", "true");
+            b.UseSetting("Delivery:AllowPrivateNetworks", "true");
+        });
+        using var client = apiFactory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Ping Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var targetEpResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(new Uri(baseUri, "/target").ToString(), "Target", ["order.*"], 8, true));
+        var targetEp = (await targetEpResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        using var otherEpResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(new Uri(baseUri, "/other").ToString(), "Other Wildcard", ["*"], 8, true));
+        otherEpResp.EnsureSuccessStatusCode();
+
+        using var pingResp = await client.PostAsync(new Uri($"/v1/endpoints/{targetEp.Id}/test", UriKind.Relative), null);
+        pingResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var ping = (await pingResp.Content.ReadFromJsonAsync<SendTestEventResponse>())!;
+
+        var workerBuilder = WorkerHost.CreateBuilder();
+        workerBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = _fixture.ConnectionString,
+            ["Delivery:AllowHttp"] = "true",
+            ["Delivery:AllowPrivateNetworks"] = "true",
+            ["Worker:ClaimPollIntervalMilliseconds"] = "25",
+            ["Worker:DatabaseReadyRetrySeconds"] = "1"
+        });
+        using var workerHost = workerBuilder.Build();
+        await workerHost.StartAsync();
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        while (DateTimeOffset.UtcNow < deadline && targetReceived.IsEmpty)
+        {
+            await Task.Delay(25);
+        }
+
+        await workerHost.StopAsync(CancellationToken.None);
+
+        var delivered = targetReceived.ShouldHaveSingleItem();
+        delivered.EventType.ShouldBe("hookrelay.ping");
+        using (var doc = JsonDocument.Parse(delivered.Body))
+        {
+            doc.RootElement.GetProperty("id").GetString().ShouldBe(ping.EventId.ToString("D"));
+            doc.RootElement.GetProperty("data").GetProperty("ping").GetBoolean().ShouldBeTrue();
+        }
+        Volatile.Read(ref otherReceivedCount).ShouldBe(0);
+
+        // Disabled -> 403; Deleted -> 404
+        using var disableResp = await client.PatchAsJsonAsync($"/v1/endpoints/{targetEp.Id}", new { enabled = false });
+        disableResp.EnsureSuccessStatusCode();
+
+        using var pingDisabled = await client.PostAsync(new Uri($"/v1/endpoints/{targetEp.Id}/test", UriKind.Relative), null);
+        pingDisabled.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+
+        using var deleteResp = await client.DeleteAsync(new Uri($"/v1/endpoints/{targetEp.Id}", UriKind.Relative));
+        deleteResp.StatusCode.ShouldBe(HttpStatusCode.NoContent);
+
+        using var pingDeleted = await client.PostAsync(new Uri($"/v1/endpoints/{targetEp.Id}/test", UriKind.Relative), null);
+        pingDeleted.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task ReplayFailed_FiltersByPeriodAndStatusAndEnforcesEndpointState()
+    {
+        using var client = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Bulk Replay Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/bulk", "Bulk EP", ["*"], 8, true));
+        var ep = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        var t0 = new DateTimeOffset(2026, 12, 7, 10, 0, 0, TimeSpan.Zero);
+        Guid failedInRangeId;
+        Guid failedOutOfRangeId;
+
+        await using (var scope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            var evId = Guid.CreateVersion7(t0);
+            db.Events.Add(new WebhookEvent
+            {
+                Id = evId,
+                TenantId = tenant.Id,
+                EventType = "bulk.test",
+                Payload = """{"ok":true}""",
+                CreatedAt = t0
+            });
+
+            failedInRangeId = Guid.CreateVersion7(t0.AddMinutes(5));
+            failedOutOfRangeId = Guid.CreateVersion7(t0.AddHours(-2));
+
+            db.Deliveries.AddRange(
+                new Delivery
+                {
+                    Id = failedInRangeId,
+                    TenantId = tenant.Id,
+                    EventId = evId,
+                    EndpointId = ep.Id,
+                    Status = DeliveryStatus.Failed,
+                    AttemptCount = 8,
+                    CreatedAt = t0.AddMinutes(5),
+                    CompletedAt = t0.AddMinutes(6)
+                },
+                new Delivery
+                {
+                    Id = failedOutOfRangeId,
+                    TenantId = tenant.Id,
+                    EventId = evId,
+                    EndpointId = ep.Id,
+                    Status = DeliveryStatus.Failed,
+                    AttemptCount = 8,
+                    CreatedAt = t0.AddHours(-2),
+                    CompletedAt = t0.AddHours(-1)
+                },
+                new Delivery
+                {
+                    Id = Guid.CreateVersion7(t0.AddMinutes(6)),
+                    TenantId = tenant.Id,
+                    EventId = evId,
+                    EndpointId = ep.Id,
+                    Status = DeliveryStatus.Succeeded,
+                    AttemptCount = 1,
+                    CreatedAt = t0.AddMinutes(6),
+                    CompletedAt = t0.AddMinutes(6)
+                });
+            await db.SaveChangesAsync();
+        }
+
+        // Invalid range -> 400
+        using var badRangeResp = await client.PostAsJsonAsync(
+            $"/v1/endpoints/{ep.Id}/replay-failed",
+            new { from = t0.AddMinutes(10), to = t0 });
+        badRangeResp.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        // Valid range covering only failedInRangeId
+        using var replayResp = await client.PostAsJsonAsync(
+            $"/v1/endpoints/{ep.Id}/replay-failed",
+            new { from = t0, to = t0.AddMinutes(10) });
+        replayResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var replayBody = (await replayResp.Content.ReadFromJsonAsync<ReplayFailedResponse>())!;
+        replayBody.Replayed.ShouldBe(1);
+
+        await using (var verifyScope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            var newReplay = await db.Deliveries.AsNoTracking()
+                .SingleAsync(d => d.EndpointId == ep.Id && d.Status == DeliveryStatus.Pending);
+            newReplay.ReplayOf.ShouldBe(failedInRangeId);
+        }
+
+        // Disabled -> 403; Deleted -> 404
+        using var disableResp = await client.PatchAsJsonAsync($"/v1/endpoints/{ep.Id}", new { enabled = false });
+        disableResp.EnsureSuccessStatusCode();
+
+        using var disabledReplayResp = await client.PostAsync(
+            new Uri($"/v1/endpoints/{ep.Id}/replay-failed", UriKind.Relative),
+            null);
+        disabledReplayResp.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+
+        using var deleteResp = await client.DeleteAsync(new Uri($"/v1/endpoints/{ep.Id}", UriKind.Relative));
+        deleteResp.StatusCode.ShouldBe(HttpStatusCode.NoContent);
+
+        using var deletedReplayResp = await client.PostAsync(
+            new Uri($"/v1/endpoints/{ep.Id}/replay-failed", UriKind.Relative),
+            null);
+        deletedReplayResp.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task ReplayFailed_NonEmptyChunkedBodyWithoutContentType_Returns415UnsupportedMediaType()
+    {
+        using var client = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Chunked 415 Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/chunked", "Chunked EP", ["*"], 8, true));
+        var ep = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        using var content = new UnknownLengthRawContent("""{"from":"2026-12-01T00:00:00Z"}""");
+        using var response = await client.PostAsync(
+            new Uri($"/v1/endpoints/{ep.Id}/replay-failed", UriKind.Relative),
+            content);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.UnsupportedMediaType);
+        response.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+    }
+
+    [Fact]
+    public async Task ReplayFailed_OversizedBody_Returns413PayloadTooLarge()
+    {
+        using var client = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Oversized 413 Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/oversized", "Oversized EP", ["*"], 8, true));
+        var ep = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        var largeJson = $$$"""{"from":"2026-12-01T00:00:00Z","padding":"{{{new string('a', 5000)}}}"}""";
+
+        using var sizedContent = new StringContent(largeJson, Encoding.UTF8, "application/json");
+        using var sizedResp = await client.PostAsync(
+            new Uri($"/v1/endpoints/{ep.Id}/replay-failed", UriKind.Relative),
+            sizedContent);
+        sizedResp.StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+
+        using var streamingContent = new UnknownLengthRawContent(largeJson, "application/json");
+        using var streamingResp = await client.PostAsync(
+            new Uri($"/v1/endpoints/{ep.Id}/replay-failed", UriKind.Relative),
+            streamingContent);
+        streamingResp.StatusCode.ShouldBe(HttpStatusCode.RequestEntityTooLarge);
+    }
+
+    [Fact]
+    public async Task ReplayFailed_ExceedingMaxBulkReplayCount_Returns422AndCreatesNoDeliveries()
+    {
+        using var limitedFactory = _fixture.Factory.WithWebHostBuilder(b =>
+            b.UseSetting("Delivery:MaxBulkReplayCount", "3"));
+        using var client = limitedFactory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Bulk Limit 422 Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/bulk-limit", "Limit EP", ["*"], 8, true));
+        var ep = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        var t0 = new DateTimeOffset(2026, 12, 7, 10, 0, 0, TimeSpan.Zero);
+        await using (var scope = limitedFactory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            var evId = Guid.CreateVersion7(t0);
+            db.Events.Add(new WebhookEvent
+            {
+                Id = evId,
+                TenantId = tenant.Id,
+                EventType = "bulk.cap",
+                Payload = "{}",
+                CreatedAt = t0
+            });
+
+            for (var i = 0; i < 4; i++)
+            {
+                db.Deliveries.Add(new Delivery
+                {
+                    Id = Guid.CreateVersion7(t0.AddSeconds(i)),
+                    TenantId = tenant.Id,
+                    EventId = evId,
+                    EndpointId = ep.Id,
+                    Status = DeliveryStatus.Failed,
+                    AttemptCount = 8,
+                    CreatedAt = t0.AddSeconds(i),
+                    CompletedAt = t0.AddSeconds(i + 1)
+                });
+            }
+
+            await db.SaveChangesAsync();
+        }
+
+        using var replayResp = await client.PostAsync(
+            new Uri($"/v1/endpoints/{ep.Id}/replay-failed", UriKind.Relative),
+            null);
+
+        replayResp.StatusCode.ShouldBe(HttpStatusCode.UnprocessableEntity);
+        replayResp.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+
+        await using (var verifyScope = limitedFactory.Services.CreateAsyncScope())
+        {
+            var db = verifyScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            (await db.Deliveries.CountAsync(d => d.EndpointId == ep.Id && d.Status == DeliveryStatus.Pending)).ShouldBe(0);
+        }
+    }
+
+    private sealed class UnknownLengthRawContent : HttpContent
+    {
+        private readonly byte[] _bytes;
+
+        public UnknownLengthRawContent(string text, string? contentType = null)
+        {
+            _bytes = Encoding.UTF8.GetBytes(text);
+            if (contentType is not null)
+            {
+                Headers.TryAddWithoutValidation("Content-Type", contentType);
+            }
+        }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            stream.WriteAsync(_bytes, 0, _bytes.Length);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
         }
     }
 }

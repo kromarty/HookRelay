@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using HookRelay.Core.Options;
 using HookRelay.Infrastructure.Deliveries;
+using HookRelay.Infrastructure.Security;
 using HookRelay.Verification;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -458,5 +459,78 @@ public sealed class WebhookSenderTests
         result.Outcome.ShouldBe(DeliveryOutcomeKind.Timeout);
         result.StatusCode.ShouldBeNull();
         result.Error.ShouldBe("Request timed out.");
+    }
+
+    [Fact]
+    public async Task SendAsync_SsrfBlockedException_ReturnsBlockedOutcome()
+    {
+        var handler = new RecordingHandler((_, _) =>
+            throw new HttpRequestException(
+                "Connection blocked",
+                new SsrfBlockedException("Connection blocked by SSRF policy: target resolves to a forbidden or private network address.")));
+
+        var sender = new WebhookSender(
+            new StubHttpClientFactory(handler),
+            Options.Create(new DeliveryOptions()),
+            new FakeTimeProvider(),
+            NullLogger<WebhookSender>.Instance);
+
+        var result = await sender.SendAsync(CreateClaimedDelivery());
+
+        result.Outcome.ShouldBe(DeliveryOutcomeKind.Blocked);
+        result.StatusCode.ShouldBeNull();
+        result.Error.ShouldNotBeNull();
+        result.Error.ShouldContain("SSRF policy");
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests, 42)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, 90)]
+    public async Task SendAsync_RetryAfterDeltaHeader_ExtractsDelay(HttpStatusCode statusCode, int delaySeconds)
+    {
+        var handler = new RecordingHandler((_, _) =>
+        {
+            var response = new HttpResponseMessage(statusCode);
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(
+                TimeSpan.FromSeconds(delaySeconds));
+            return Task.FromResult(response);
+        });
+
+        var sender = new WebhookSender(
+            new StubHttpClientFactory(handler),
+            Options.Create(new DeliveryOptions()),
+            new FakeTimeProvider(),
+            NullLogger<WebhookSender>.Instance);
+
+        var result = await sender.SendAsync(CreateClaimedDelivery());
+
+        result.Outcome.ShouldBe(DeliveryOutcomeKind.HttpError);
+        result.StatusCode.ShouldBe((int)statusCode);
+        result.RetryAfterDelay.ShouldBe(TimeSpan.FromSeconds(delaySeconds));
+    }
+
+    [Fact]
+    public async Task SendAsync_RetryAfterHttpDateHeader_ExtractsDelayRelativeToTimeProvider()
+    {
+        var now = new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
+        var timeProvider = new FakeTimeProvider(now);
+        var handler = new RecordingHandler((_, _) =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(now.AddSeconds(75));
+            return Task.FromResult(response);
+        });
+
+        var sender = new WebhookSender(
+            new StubHttpClientFactory(handler),
+            Options.Create(new DeliveryOptions()),
+            timeProvider,
+            NullLogger<WebhookSender>.Instance);
+
+        var result = await sender.SendAsync(CreateClaimedDelivery());
+
+        result.Outcome.ShouldBe(DeliveryOutcomeKind.HttpError);
+        result.StatusCode.ShouldBe(429);
+        result.RetryAfterDelay.ShouldBe(TimeSpan.FromSeconds(75));
     }
 }

@@ -24,6 +24,13 @@ internal static class DeliveryEndpoints
             .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
+        group.MapPost("/{id:guid}/replay", ReplayDeliveryAsync)
+            .Produces<ReplayDeliveryResponse>(StatusCodes.Status202Accepted)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
+
         return app;
     }
 
@@ -103,6 +110,27 @@ internal static class DeliveryEndpoints
         }
 
         return Results.Ok(DeliveryContractMappings.ToDetailsResponse(item));
+    }
+
+    private static async Task<IResult> ReplayDeliveryAsync(
+        Guid id,
+        ClaimsPrincipal user,
+        DeliveryReplayService replayService,
+        CancellationToken cancellationToken)
+    {
+        var tenantId = user.GetTenantId();
+        var result = await replayService.ReplayDeliveryAsync(tenantId, id, cancellationToken);
+
+        return result.Status switch
+        {
+            ReplayOutcomeStatus.NotFound => ProblemResults.NotFound("Delivery or endpoint was not found."),
+            ReplayOutcomeStatus.EndpointDisabled => ProblemResults.Forbidden("Endpoint is disabled."),
+            ReplayOutcomeStatus.DeliveryNotCompleted => ProblemResults.Conflict("Only completed deliveries can be replayed."),
+            ReplayOutcomeStatus.Succeeded => Results.Accepted(
+                $"/v1/deliveries/{result.DeliveryId}",
+                new ReplayDeliveryResponse(result.DeliveryId!.Value, result.ReplayOf!.Value)),
+            _ => throw new InvalidOperationException($"Unexpected replay outcome: {result.Status}.")
+        };
     }
 }
 

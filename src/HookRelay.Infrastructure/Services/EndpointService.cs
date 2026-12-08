@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HookRelay.Core.Entities;
 using HookRelay.Core.Matching;
 using HookRelay.Core.Options;
@@ -30,6 +31,20 @@ public sealed record UpdateEndpointInput(
     bool? Enabled);
 
 public sealed record CreatedEndpointResult(WebhookEndpoint Endpoint, string Secret);
+
+public sealed record RotateSecretResult(string Secret, DateTimeOffset PreviousSecretExpiresAt);
+
+public enum SendTestEventStatus
+{
+    Succeeded = 0,
+    NotFound = 1,
+    EndpointDisabled = 2
+}
+
+public sealed record SendTestEventResult(
+    SendTestEventStatus Status,
+    Guid? EventId = null,
+    Guid? DeliveryId = null);
 
 public sealed partial class EndpointService
 {
@@ -268,27 +283,19 @@ public sealed partial class EndpointService
                     {
                         if (input.Enabled.Value)
                         {
-                            setters.SetProperty(
-                                e => e.DisabledReason,
-                                e => e.Status != EndpointStatus.Active ? null : e.DisabledReason);
-                            setters.SetProperty(
-                                e => e.ConsecutiveFailures,
-                                e => e.Status != EndpointStatus.Active ? 0 : e.ConsecutiveFailures);
-                            setters.SetProperty(
-                                e => e.CircuitOpenUntil,
-                                e => e.Status != EndpointStatus.Active ? null : e.CircuitOpenUntil);
-                            setters.SetProperty(
-                                e => e.CircuitTrips,
-                                e => e.Status != EndpointStatus.Active ? 0 : e.CircuitTrips);
-                            setters.SetProperty(
-                                e => e.ProbeLockedUntil,
-                                e => e.Status != EndpointStatus.Active ? null : e.ProbeLockedUntil);
+                            setters.SetProperty(e => e.DisabledReason, (string?)null);
+                            setters.SetProperty(e => e.ConsecutiveFailures, 0);
+                            setters.SetProperty(e => e.CircuitOpenUntil, (DateTimeOffset?)null);
+                            setters.SetProperty(e => e.CircuitTrips, 0);
+                            setters.SetProperty(e => e.ProbeLockedUntil, (DateTimeOffset?)null);
                             setters.SetProperty(e => e.Status, EndpointStatus.Active);
                         }
                         else
                         {
                             setters.SetProperty(e => e.Status, EndpointStatus.Disabled);
                             setters.SetProperty(e => e.DisabledReason, "manual");
+                            setters.SetProperty(e => e.CircuitOpenUntil, (DateTimeOffset?)null);
+                            setters.SetProperty(e => e.ProbeLockedUntil, (DateTimeOffset?)null);
                         }
                     }
                 },
@@ -353,6 +360,117 @@ public sealed partial class EndpointService
         LogEndpointDeleted(_logger, endpointId, tenantId);
 
         return true;
+    }
+
+    public async Task<RotateSecretResult?> RotateSecretAsync(
+        Guid tenantId,
+        Guid endpointId,
+        CancellationToken cancellationToken = default)
+    {
+        var now = _timeProvider.GetUtcNow();
+        var previousExpiresAt = now.AddHours(24);
+        var plaintextSecret = EndpointSecretProtector.GeneratePlaintextSecret();
+        var newProtectedSecret = _secretProtector.Protect(plaintextSecret);
+
+        var updatedRows = await _dbContext.Endpoints
+            .Where(e => e.Id == endpointId && e.TenantId == tenantId && e.DeletedAt == null)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(e => e.PreviousSecretProtected, e => e.SecretProtected)
+                    .SetProperty(e => e.PreviousSecretExpiresAt, previousExpiresAt)
+                    .SetProperty(e => e.SecretProtected, newProtectedSecret)
+                    .SetProperty(e => e.UpdatedAt, now),
+                cancellationToken);
+
+        if (updatedRows == 0)
+        {
+            return null;
+        }
+
+        LogEndpointSecretRotated(_logger, endpointId, tenantId, previousExpiresAt);
+
+        return new RotateSecretResult(plaintextSecret, previousExpiresAt);
+    }
+
+    public async Task<SendTestEventResult> SendTestEventAsync(
+        Guid tenantId,
+        Guid endpointId,
+        string? traceparent,
+        CancellationToken cancellationToken = default)
+    {
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        var endpoint = await _dbContext.Endpoints
+            .FromSqlInterpolated(
+                $"""
+                SELECT *
+                FROM endpoints
+                WHERE id = {endpointId}
+                  AND tenant_id = {tenantId}
+                FOR SHARE
+                """)
+            .AsNoTracking()
+            .Select(e => new { e.Id, e.Status, e.DeletedAt })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (endpoint is null || endpoint.DeletedAt.HasValue)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return new SendTestEventResult(SendTestEventStatus.NotFound);
+        }
+
+        if (endpoint.Status == EndpointStatus.Disabled)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return new SendTestEventResult(SendTestEventStatus.EndpointDisabled);
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        var normalizedTraceparent = NormalizeTraceparent(traceparent);
+
+        var pingEvent = new WebhookEvent
+        {
+            Id = Guid.CreateVersion7(now),
+            TenantId = tenantId,
+            EventType = "hookrelay.ping",
+            Payload = """{"ping":true}""",
+            Traceparent = normalizedTraceparent,
+            CreatedAt = now
+        };
+
+        var pingDelivery = new Delivery
+        {
+            Id = Guid.CreateVersion7(now),
+            TenantId = tenantId,
+            EventId = pingEvent.Id,
+            EndpointId = endpointId,
+            Status = DeliveryStatus.Pending,
+            AttemptCount = 0,
+            NextAttemptAt = now,
+            CreatedAt = now
+        };
+
+        _dbContext.Events.Add(pingEvent);
+        _dbContext.Deliveries.Add(pingDelivery);
+        await _dbContext.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+
+        LogTestPingCreated(_logger, endpointId, tenantId, pingEvent.Id, pingDelivery.Id);
+
+        return new SendTestEventResult(SendTestEventStatus.Succeeded, pingEvent.Id, pingDelivery.Id);
+    }
+
+    private static string? NormalizeTraceparent(string? traceparent)
+    {
+        if (string.IsNullOrWhiteSpace(traceparent))
+        {
+            return null;
+        }
+
+        var trimmed = traceparent.Trim();
+        return trimmed.Length <= 128 && ActivityContext.TryParse(trimmed, null, out _)
+            ? trimmed
+            : null;
     }
 
     private static void ValidateDescription(string? description, Dictionary<string, List<string>> errors)
@@ -468,4 +586,23 @@ public sealed partial class EndpointService
         ILogger logger,
         Guid endpointId,
         Guid tenantId);
+
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Rotated signing secret for endpoint {EndpointId} (tenant {TenantId}, previous expires at {PreviousExpiresAt})")]
+    private static partial void LogEndpointSecretRotated(
+        ILogger logger,
+        Guid endpointId,
+        Guid tenantId,
+        DateTimeOffset previousExpiresAt);
+
+    [LoggerMessage(
+        Level = LogLevel.Information,
+        Message = "Created test ping event {EventId} and delivery {DeliveryId} for endpoint {EndpointId} (tenant {TenantId})")]
+    private static partial void LogTestPingCreated(
+        ILogger logger,
+        Guid endpointId,
+        Guid tenantId,
+        Guid eventId,
+        Guid deliveryId);
 }

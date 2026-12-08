@@ -18,6 +18,13 @@ internal static class ProblemResults
             statusCode: StatusCodes.Status401Unauthorized,
             type: "https://tools.ietf.org/html/rfc9110#section-15.5.2");
 
+    public static IResult Forbidden(string detail) =>
+        Results.Problem(
+            title: "Forbidden",
+            detail: detail,
+            statusCode: StatusCodes.Status403Forbidden,
+            type: "https://tools.ietf.org/html/rfc9110#section-15.5.4");
+
     public static IResult NotFound(string detail) =>
         Results.Problem(
             title: "Not Found",

@@ -70,6 +70,10 @@ internal sealed class WebhookEndpointConfiguration : IEntityTypeConfiguration<We
         builder.HasIndex(e => new { e.TenantId, e.Id })
             .HasDatabaseName("ix_endpoints_tenant_created")
             .IsDescending(false, true);
+
+        builder.HasIndex(e => e.CircuitOpenUntil)
+            .HasDatabaseName("ix_endpoints_circuit_open")
+            .HasFilter("status = 'circuit_open' AND deleted_at IS NULL");
     }
 
     private static string ToDatabaseValue(EndpointStatus status) => status switch

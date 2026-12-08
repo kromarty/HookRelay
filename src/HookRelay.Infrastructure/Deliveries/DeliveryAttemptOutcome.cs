@@ -6,7 +6,8 @@ public enum DeliveryOutcomeKind
     HttpError = 1,
     Timeout = 2,
     Network = 3,
-    InternalError = 4
+    InternalError = 4,
+    Blocked = 5
 }
 
 public sealed record DeliveryAttemptResult(
@@ -15,4 +16,5 @@ public sealed record DeliveryAttemptResult(
     int DurationMs,
     int? StatusCode,
     string? Error,
-    string? ResponseSnippet);
+    string? ResponseSnippet,
+    TimeSpan? RetryAfterDelay = null);

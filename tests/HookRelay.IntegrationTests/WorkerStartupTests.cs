@@ -3,6 +3,7 @@ using HookRelay.Core.Options;
 using HookRelay.Worker;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
@@ -141,5 +142,56 @@ public sealed class WorkerStartupTests
         using var host = builder.Build();
 
         await Should.ThrowAsync<OptionsValidationException>(() => host.StartAsync());
+    }
+
+    [Theory]
+    [InlineData("Circuit:CooldownSeconds", "10")]
+    [InlineData("Retention:Days", "0")]
+    [InlineData("Worker:ProbePollIntervalMilliseconds", "10")]
+    [InlineData("Worker:ShutdownDrainTimeoutSeconds", "0")]
+    public async Task StartAsync_InvalidStageFourOptions_ThrowsOptionsValidationException(string key, string value)
+    {
+        var builder = WorkerHost.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = StubConnectionString,
+            [key] = value
+        });
+        using var host = builder.Build();
+
+        await Should.ThrowAsync<OptionsValidationException>(() => host.StartAsync());
+    }
+
+    [Fact]
+    public void Build_ConfiguredShutdownDrainTimeoutInMemory_UpdatesHostShutdownTimeout()
+    {
+        var builder = WorkerHost.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = StubConnectionString,
+            ["Worker:ShutdownDrainTimeoutSeconds"] = "90"
+        });
+        using var host = builder.Build();
+
+        var hostOptions = host.Services.GetRequiredService<IOptions<HostOptions>>().Value;
+        hostOptions.ShutdownTimeout.ShouldBe(TimeSpan.FromSeconds(100));
+    }
+
+    [Fact]
+    public void Build_ConfiguredShutdownDrainTimeoutViaConfigureDelegate_UpdatesHostShutdownTimeout()
+    {
+        var builder = WorkerHost.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = StubConnectionString
+        });
+        builder.Services.Configure<WorkerOptions>(o => o.ShutdownDrainTimeoutSeconds = 120);
+        using var host = builder.Build();
+
+        var hostOptions = host.Services.GetRequiredService<IOptions<HostOptions>>().Value;
+        hostOptions.ShutdownTimeout.ShouldBe(TimeSpan.FromSeconds(130));
     }
 }

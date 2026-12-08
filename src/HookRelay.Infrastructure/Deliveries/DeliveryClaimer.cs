@@ -1,4 +1,6 @@
 using System.Data;
+using HookRelay.Core.Delivery;
+using HookRelay.Core.Entities;
 using HookRelay.Core.Options;
 using HookRelay.Infrastructure.Persistence;
 using HookRelay.Infrastructure.Security;
@@ -13,19 +15,48 @@ namespace HookRelay.Infrastructure.Deliveries;
 public sealed partial class DeliveryClaimer
 {
     public const string ClaimSql = """
-        WITH due AS (
-            SELECT d.id
-            FROM deliveries d
-            JOIN endpoints e ON e.id = d.endpoint_id
-            WHERE (
-                    (d.status = 'pending'   AND d.next_attempt_at <= now())
-                 OR (d.status = 'in_flight' AND d.locked_until   <  now())
-                  )
-              AND e.status = 'active'
+        WITH worker_load AS (
+            SELECT endpoint_id, in_worker
+            FROM unnest(@in_flight_endpoint_ids, @in_flight_counts) AS w(endpoint_id, in_worker)
+        ),
+        due_endpoints AS (
+            SELECT e.id,
+                   e.max_concurrency - COALESCE(w.in_worker, 0) AS allowance,
+                   oldest.min_next_attempt_at
+            FROM endpoints e
+            LEFT JOIN worker_load w ON w.endpoint_id = e.id
+            CROSS JOIN LATERAL (
+                SELECT d0.next_attempt_at AS min_next_attempt_at
+                FROM deliveries d0
+                WHERE d0.endpoint_id = e.id
+                  AND (
+                        (d0.status = 'pending'   AND d0.next_attempt_at <= @now)
+                     OR (d0.status = 'in_flight' AND d0.locked_until    <  now() AND d0.attempt_count < @max_attempts)
+                      )
+                ORDER BY d0.next_attempt_at
+                LIMIT 1
+            ) oldest
+            WHERE e.status = 'active'
               AND e.deleted_at IS NULL
-            ORDER BY d.next_attempt_at
+              AND e.max_concurrency > COALESCE(w.in_worker, 0)
+            ORDER BY oldest.min_next_attempt_at
+        ),
+        due AS (
+            SELECT picked.id
+            FROM due_endpoints de
+            CROSS JOIN LATERAL (
+                SELECT d1.id
+                FROM deliveries d1
+                WHERE d1.endpoint_id = de.id
+                  AND (
+                        (d1.status = 'pending'   AND d1.next_attempt_at <= @now)
+                     OR (d1.status = 'in_flight' AND d1.locked_until    <  now() AND d1.attempt_count < @max_attempts)
+                      )
+                ORDER BY d1.next_attempt_at
+                LIMIT LEAST(de.allowance, @batch)
+                FOR UPDATE OF d1 SKIP LOCKED
+            ) picked
             LIMIT @batch
-            FOR UPDATE OF d SKIP LOCKED
         )
         UPDATE deliveries d
         SET status        = 'in_flight',
@@ -34,11 +65,88 @@ public sealed partial class DeliveryClaimer
             attempt_count = d.attempt_count + 1
         FROM due
         WHERE d.id = due.id
-        RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count;
+        RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until;
+        """;
+
+    public const string ProbeClaimSql = """
+        WITH due_endpoints AS (
+            SELECT e.id
+            FROM endpoints e
+            WHERE e.status = 'circuit_open'
+              AND e.deleted_at IS NULL
+              AND e.circuit_open_until <= @now
+              AND (e.probe_locked_until IS NULL OR e.probe_locked_until < now())
+              AND EXISTS (
+                  SELECT 1
+                  FROM deliveries d_chk
+                  WHERE d_chk.endpoint_id = e.id
+                    AND (
+                          (d_chk.status = 'pending'   AND d_chk.next_attempt_at <= @now)
+                       OR (d_chk.status = 'in_flight' AND d_chk.locked_until    <  now() AND d_chk.attempt_count < @max_attempts)
+                        )
+              )
+            ORDER BY e.circuit_open_until
+            LIMIT @max_probes
+            FOR UPDATE OF e SKIP LOCKED
+        ),
+        picked_probes AS (
+            SELECT picked.id, picked.endpoint_id
+            FROM due_endpoints de
+            CROSS JOIN LATERAL (
+                SELECT d1.id, d1.endpoint_id
+                FROM deliveries d1
+                WHERE d1.endpoint_id = de.id
+                  AND (
+                        (d1.status = 'pending'   AND d1.next_attempt_at <= @now)
+                     OR (d1.status = 'in_flight' AND d1.locked_until    <  now() AND d1.attempt_count < @max_attempts)
+                      )
+                ORDER BY d1.next_attempt_at
+                LIMIT 1
+                FOR UPDATE OF d1 SKIP LOCKED
+            ) picked
+        ),
+        locked_endpoints AS (
+            UPDATE endpoints e
+            SET probe_locked_until = now() + make_interval(secs => @lease_seconds)
+            FROM picked_probes p
+            WHERE e.id = p.endpoint_id
+            RETURNING p.id AS delivery_id
+        )
+        UPDATE deliveries d
+        SET status        = 'in_flight',
+            locked_by     = @worker_id,
+            locked_until  = now() + make_interval(secs => @lease_seconds),
+            attempt_count = d.attempt_count + 1
+        FROM locked_endpoints le
+        WHERE d.id = le.delivery_id
+        RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until;
+        """;
+
+    public const string FailExpiredMaxAttemptSql = """
+        WITH expired AS (
+            SELECT d.id
+            FROM deliveries d
+            WHERE d.status = 'in_flight'
+              AND d.locked_until < now()
+              AND d.attempt_count >= @max_attempts
+            ORDER BY d.locked_until
+            LIMIT @batch
+            FOR UPDATE OF d SKIP LOCKED
+        )
+        UPDATE deliveries d
+        SET status          = 'failed',
+            completed_at    = @now,
+            next_attempt_at = NULL,
+            locked_by       = NULL,
+            locked_until    = NULL,
+            last_error      = 'lease_expired_max_attempts'
+        FROM expired
+        WHERE d.id = expired.id;
         """;
 
     private readonly HookRelayDbContext _dbContext;
     private readonly EndpointSecretProtector _secretProtector;
+    private readonly BackoffCalculator _backoffCalculator;
     private readonly IOptions<DeliveryOptions> _deliveryOptions;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DeliveryClaimer> _logger;
@@ -46,18 +154,21 @@ public sealed partial class DeliveryClaimer
     public DeliveryClaimer(
         HookRelayDbContext dbContext,
         EndpointSecretProtector secretProtector,
+        BackoffCalculator backoffCalculator,
         IOptions<DeliveryOptions> deliveryOptions,
         TimeProvider timeProvider,
         ILogger<DeliveryClaimer> logger)
     {
         ArgumentNullException.ThrowIfNull(dbContext);
         ArgumentNullException.ThrowIfNull(secretProtector);
+        ArgumentNullException.ThrowIfNull(backoffCalculator);
         ArgumentNullException.ThrowIfNull(deliveryOptions);
         ArgumentNullException.ThrowIfNull(timeProvider);
         ArgumentNullException.ThrowIfNull(logger);
 
         _dbContext = dbContext;
         _secretProtector = secretProtector;
+        _backoffCalculator = backoffCalculator;
         _deliveryOptions = deliveryOptions;
         _timeProvider = timeProvider;
         _logger = logger;
@@ -73,16 +184,285 @@ public sealed partial class DeliveryClaimer
         return true;
     }
 
+    public Task<IReadOnlyList<ClaimedDelivery>> ClaimBatchAsync(
+        string workerId,
+        int batchSize,
+        CancellationToken cancellationToken = default) =>
+        ClaimBatchAsync(workerId, batchSize, inFlightByEndpoint: null, cancellationToken);
+
     public async Task<IReadOnlyList<ClaimedDelivery>> ClaimBatchAsync(
         string workerId,
         int batchSize,
+        IReadOnlyDictionary<Guid, int>? inFlightByEndpoint,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
         ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
 
         var options = _deliveryOptions.Value;
-        var rows = await ClaimRowsAsync(workerId, batchSize, options.LeaseSeconds, cancellationToken);
+        var now = _timeProvider.GetUtcNow();
+        var rows = await ClaimRowsAsync(
+            workerId,
+            batchSize,
+            options.LeaseSeconds,
+            options.MaxAttempts,
+            now,
+            inFlightByEndpoint,
+            cancellationToken);
+
+        return await HydrateClaimedDeliveriesAsync(rows, isProbe: false, now, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<ClaimedDelivery>> ClaimProbesAsync(
+        string workerId,
+        int maxProbes,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxProbes, 1);
+
+        var options = _deliveryOptions.Value;
+        var now = _timeProvider.GetUtcNow();
+        var rows = await ClaimProbeRowsAsync(workerId, maxProbes, options.LeaseSeconds, options.MaxAttempts, now, cancellationToken);
+
+        return await HydrateClaimedDeliveriesAsync(rows, isProbe: true, now, cancellationToken);
+    }
+
+    public async Task<int> FailExpiredMaxAttemptDeliveriesAsync(
+        int batchSize,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
+
+        var options = _deliveryOptions.Value;
+        var now = _timeProvider.GetUtcNow();
+
+        await _dbContext.Database.OpenConnectionAsync(cancellationToken);
+        var connection = (NpgsqlConnection)_dbContext.Database.GetDbConnection();
+
+        await using var command = new NpgsqlCommand(FailExpiredMaxAttemptSql, connection);
+        command.Parameters.Add(new NpgsqlParameter("batch", NpgsqlDbType.Integer) { Value = batchSize });
+        command.Parameters.Add(new NpgsqlParameter("max_attempts", NpgsqlDbType.Integer) { Value = options.MaxAttempts });
+        command.Parameters.Add(new NpgsqlParameter("now", NpgsqlDbType.TimestampTz) { Value = now.ToUniversalTime() });
+
+        var affected = await command.ExecuteNonQueryAsync(cancellationToken);
+        if (affected > 0)
+        {
+            LogExpiredMaxAttemptDeliveriesFailed(_logger, affected, options.MaxAttempts);
+        }
+
+        return affected;
+    }
+
+    public async Task<bool> ReleaseUnstartedLeaseAsync(
+        ClaimedDelivery delivery,
+        string workerId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(delivery);
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
+
+        var now = _timeProvider.GetUtcNow();
+
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        await ClearProbeLockIfHeldAsync(delivery, cancellationToken);
+
+        var updatedRows = await _dbContext.Deliveries
+            .Where(d => d.Id == delivery.DeliveryId
+                && d.LockedBy == workerId
+                && d.Status == DeliveryStatus.InFlight
+                && d.AttemptCount == delivery.AttemptCount)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(d => d.Status, DeliveryStatus.Pending)
+                    .SetProperty(d => d.AttemptCount, d => d.AttemptCount > 0 ? d.AttemptCount - 1 : 0)
+                    .SetProperty(d => d.NextAttemptAt, now)
+                    .SetProperty(d => d.LockedBy, (string?)null)
+                    .SetProperty(d => d.LockedUntil, (DateTimeOffset?)null),
+                cancellationToken);
+
+        if (updatedRows == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    public async Task<bool> ReleaseTimedOutShutdownAttemptAsync(
+        ClaimedDelivery delivery,
+        string workerId,
+        DateTimeOffset startedAt,
+        int durationMs,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(delivery);
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
+
+        var options = _deliveryOptions.Value;
+        var now = _timeProvider.GetUtcNow();
+        var exhausted = delivery.AttemptCount >= options.MaxAttempts;
+        var nextStatus = exhausted ? DeliveryStatus.Failed : DeliveryStatus.Pending;
+        DateTimeOffset? completedAt = exhausted ? now : null;
+        DateTimeOffset? nextAttemptAt = exhausted
+            ? null
+            : _backoffCalculator.CalculateNextAttemptAt(delivery.AttemptCount, options);
+
+        await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        await ClearProbeLockIfHeldAsync(delivery, cancellationToken);
+
+        var updatedRows = await _dbContext.Deliveries
+            .Where(d => d.Id == delivery.DeliveryId
+                && d.LockedBy == workerId
+                && d.Status == DeliveryStatus.InFlight
+                && d.AttemptCount == delivery.AttemptCount)
+            .ExecuteUpdateAsync(
+                setters => setters
+                    .SetProperty(d => d.Status, nextStatus)
+                    .SetProperty(d => d.CompletedAt, completedAt)
+                    .SetProperty(d => d.NextAttemptAt, nextAttemptAt)
+                    .SetProperty(d => d.LockedBy, (string?)null)
+                    .SetProperty(d => d.LockedUntil, (DateTimeOffset?)null)
+                    .SetProperty(d => d.LastStatusCode, (int?)null)
+                    .SetProperty(d => d.LastError, "shutdown_timeout"),
+                cancellationToken);
+
+        if (updatedRows == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        _dbContext.DeliveryAttempts.Add(new DeliveryAttempt
+        {
+            Id = Guid.CreateVersion7(startedAt),
+            DeliveryId = delivery.DeliveryId,
+            AttemptNo = delivery.AttemptCount,
+            StartedAt = startedAt.ToUniversalTime(),
+            DurationMs = durationMs,
+            StatusCode = null,
+            Error = "shutdown_timeout",
+            ResponseSnippet = null
+        });
+
+        await _dbContext.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    private async Task ClearProbeLockIfHeldAsync(ClaimedDelivery delivery, CancellationToken cancellationToken)
+    {
+        // Maintain endpoints -> deliveries lock order across all writers to prevent 40P01 deadlocks.
+        if (!delivery.ProbeLockedUntil.HasValue)
+        {
+            return;
+        }
+
+        var probeToken = delivery.ProbeLockedUntil.Value;
+        await _dbContext.Endpoints
+            .Where(e => e.Id == delivery.EndpointId
+                && e.Status == EndpointStatus.CircuitOpen
+                && e.ProbeLockedUntil == probeToken)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(e => e.ProbeLockedUntil, (DateTimeOffset?)null),
+                cancellationToken);
+    }
+
+    internal async Task<IReadOnlyList<ClaimedDeliveryRow>> ClaimRowsAsync(
+        string workerId,
+        int batchSize,
+        int leaseSeconds,
+        int maxAttempts,
+        DateTimeOffset now,
+        IReadOnlyDictionary<Guid, int>? inFlightByEndpoint,
+        CancellationToken cancellationToken)
+    {
+        Guid[] endpointIds;
+        int[] counts;
+        if (inFlightByEndpoint is null || inFlightByEndpoint.Count == 0)
+        {
+            endpointIds = [];
+            counts = [];
+        }
+        else
+        {
+            endpointIds = new Guid[inFlightByEndpoint.Count];
+            counts = new int[inFlightByEndpoint.Count];
+            var index = 0;
+            foreach (var kvp in inFlightByEndpoint)
+            {
+                endpointIds[index] = kvp.Key;
+                counts[index] = kvp.Value;
+                index++;
+            }
+        }
+
+        await _dbContext.Database.OpenConnectionAsync(cancellationToken);
+        var connection = (NpgsqlConnection)_dbContext.Database.GetDbConnection();
+
+        await using var command = new NpgsqlCommand(ClaimSql, connection);
+        command.Parameters.Add(new NpgsqlParameter("batch", NpgsqlDbType.Integer) { Value = batchSize });
+        command.Parameters.Add(new NpgsqlParameter("worker_id", NpgsqlDbType.Text) { Value = workerId });
+        command.Parameters.Add(new NpgsqlParameter("lease_seconds", NpgsqlDbType.Double) { Value = (double)leaseSeconds });
+        command.Parameters.Add(new NpgsqlParameter("max_attempts", NpgsqlDbType.Integer) { Value = maxAttempts });
+        command.Parameters.Add(new NpgsqlParameter("now", NpgsqlDbType.TimestampTz) { Value = now.ToUniversalTime() });
+        command.Parameters.Add(new NpgsqlParameter("in_flight_endpoint_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = endpointIds });
+        command.Parameters.Add(new NpgsqlParameter("in_flight_counts", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = counts });
+
+        return await ReadClaimedRowsAsync(command, cancellationToken);
+    }
+
+    internal async Task<IReadOnlyList<ClaimedDeliveryRow>> ClaimProbeRowsAsync(
+        string workerId,
+        int maxProbes,
+        int leaseSeconds,
+        int maxAttempts,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await _dbContext.Database.OpenConnectionAsync(cancellationToken);
+        var connection = (NpgsqlConnection)_dbContext.Database.GetDbConnection();
+
+        await using var command = new NpgsqlCommand(ProbeClaimSql, connection);
+        command.Parameters.Add(new NpgsqlParameter("max_probes", NpgsqlDbType.Integer) { Value = maxProbes });
+        command.Parameters.Add(new NpgsqlParameter("worker_id", NpgsqlDbType.Text) { Value = workerId });
+        command.Parameters.Add(new NpgsqlParameter("lease_seconds", NpgsqlDbType.Double) { Value = (double)leaseSeconds });
+        command.Parameters.Add(new NpgsqlParameter("max_attempts", NpgsqlDbType.Integer) { Value = maxAttempts });
+        command.Parameters.Add(new NpgsqlParameter("now", NpgsqlDbType.TimestampTz) { Value = now.ToUniversalTime() });
+
+        return await ReadClaimedRowsAsync(command, cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<ClaimedDeliveryRow>> ReadClaimedRowsAsync(
+        NpgsqlCommand command,
+        CancellationToken cancellationToken)
+    {
+        var rows = new List<ClaimedDeliveryRow>();
+        await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rows.Add(new ClaimedDeliveryRow(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetGuid(2),
+                reader.GetGuid(3),
+                reader.GetInt32(4),
+                reader.GetFieldValue<DateTimeOffset>(5)));
+        }
+
+        return rows;
+    }
+
+    private async Task<IReadOnlyList<ClaimedDelivery>> HydrateClaimedDeliveriesAsync(
+        IReadOnlyList<ClaimedDeliveryRow> rows,
+        bool isProbe,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
         if (rows.Count == 0)
         {
             return [];
@@ -111,13 +491,13 @@ public sealed partial class DeliveryClaimer
             {
                 e.Id,
                 e.TargetUri,
+                e.MaxConcurrency,
                 e.SecretProtected,
                 e.PreviousSecretProtected,
                 e.PreviousSecretExpiresAt
             })
             .ToDictionaryAsync(e => e.Id, cancellationToken);
 
-        var now = _timeProvider.GetUtcNow();
         var endpointSecrets = new Dictionary<Guid, (IReadOnlyList<string> Secrets, string? Error)>(endpoints.Count);
 
         foreach (var endpoint in endpoints.Values)
@@ -168,39 +548,12 @@ public sealed partial class DeliveryClaimer
                 ev.CreatedAt,
                 ev.Traceparent,
                 secrets,
-                secretError));
+                secretError,
+                ep.MaxConcurrency,
+                isProbe ? row.LockedUntil : null));
         }
 
         return claimed;
-    }
-
-    internal async Task<IReadOnlyList<ClaimedDeliveryRow>> ClaimRowsAsync(
-        string workerId,
-        int batchSize,
-        int leaseSeconds,
-        CancellationToken cancellationToken)
-    {
-        await _dbContext.Database.OpenConnectionAsync(cancellationToken);
-        var connection = (NpgsqlConnection)_dbContext.Database.GetDbConnection();
-
-        await using var command = new NpgsqlCommand(ClaimSql, connection);
-        command.Parameters.Add(new NpgsqlParameter("batch", NpgsqlDbType.Integer) { Value = batchSize });
-        command.Parameters.Add(new NpgsqlParameter("worker_id", NpgsqlDbType.Text) { Value = workerId });
-        command.Parameters.Add(new NpgsqlParameter("lease_seconds", NpgsqlDbType.Double) { Value = (double)leaseSeconds });
-
-        var rows = new List<ClaimedDeliveryRow>();
-        await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            rows.Add(new ClaimedDeliveryRow(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.GetGuid(2),
-                reader.GetGuid(3),
-                reader.GetInt32(4)));
-        }
-
-        return rows;
     }
 
     [LoggerMessage(
@@ -219,4 +572,12 @@ public sealed partial class DeliveryClaimer
         Guid deliveryId,
         Guid eventId,
         Guid endpointId);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Marked {FailedCount} expired in-flight deliveries as failed because attempt count reached MaxAttempts={MaxAttempts}")]
+    private static partial void LogExpiredMaxAttemptDeliveriesFailed(
+        ILogger logger,
+        int failedCount,
+        int maxAttempts);
 }

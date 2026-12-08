@@ -4,9 +4,9 @@
 
 ## Текущее состояние
 
-- Текущий этап: **3. Диспетчер (MVP) — завершён** (следующий: **4. Надёжность и защита**)
-- Последнее обновление: 2026-12-07
-- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release --no-build` — 217 unit + 134 integration пройдены (351/351; 3 последовательных прогона на Stage 3 зелёные)
+- Текущий этап: **4. Надёжность и защита — доработан после ревью (ожидает приёмки владельца)**
+- Последнее обновление: 2026-12-08
+- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release --no-build` — 255 unit + 176 integration пройдены (431/431; 3 последовательных прогона зелёные)
 
 ## Статус этапов
 
@@ -16,12 +16,44 @@
 | 1. Домен, tenant'ы, endpoint'ы | завершён | 2026-12-06 | Схема БД + миграция `Initial`, `X-Admin-Key`, API-ключи, CRUD endpoint'ов + Data Protection, SSRF, ревью + фиксы, тесты (199/199) |
 | 2. Приём событий | завершён | 2026-12-06 | `POST /v1/events` (идемпотентность `23505`, fan-out + `FOR SHARE`, `413`), `GET /v1/events` и `GET /v1/events/{id}`, `traceparent`, ревью + фиксы, тесты (244/244) |
 | 3. Диспетчер (MVP) | завершён | 2026-12-07 | MVP диспетчера, `Verification`, `BackoffCalculator`, claim + `EXPLAIN`, `WebhookSender`, `DeliveryResultWriter`, `GET /v1/deliveries*`, `SampleReceiver`, ревью + фиксы, тесты (351/351) |
-| 4. Надёжность и защита | не начат | | |
+| 4. Надёжность и защита | на проверке | | `ADR-0004`, circuit breaker + half-open probe, `410`/`Retry-After`/авто-`disabled`, SSRF `ConnectCallback`, `maxConcurrency` + graceful shutdown, восстановление, replay + ротация + ping, retention, ревью + фиксы, тесты (431/431) |
 | 5. Наблюдаемость и эксплуатация | не начат | | |
 | 6. Производительность и документация | не начат | | |
 | 7. Расширения | не начат | | |
 
 ## Журнал сеансов (новые записи сверху)
+
+### 2026-12-08 — Ревью и доработка этапа 4
+- Сделано: устранены все 4 Major и 5 Minor замечаний по итогам независимого ревью этапа 4:
+  - `DeliveryClaimer.ClaimSql` и `docs/ARCHITECTURE.md` (Major 1): сортировка активных endpoint'ов по времени старейшей готовой доставки вынесена в неблокирующий CTE `due_endpoints` (`CROSS JOIN LATERAL ... LIMIT 1`), а `CTE due` берёт `FOR UPDATE OF d1 SKIP LOCKED` под внешним `LIMIT @batch` без внешней сортировки — исключены избыточные блокировки и голодание воркеров при множестве активных endpoint'ов;
+  - `DeliveryOptions` / `DeliveryReplayService` / `EndpointEndpoints` / `docs/API.md` (Major 2, Minor 4): добавлена настройка `Delivery:MaxBulkReplayCount` (по умолчанию `1000`, валидация `[1..100000]`, при превышении `422`), тело `POST /v1/endpoints/{id}/replay-failed` ограничено 4 КБ через общий `BoundedReadStream` (`413 Payload Too Large`) с проверкой непустого chunked-тела без `Content-Type` (`415 Unsupported Media Type`), метаданные OpenAPI обновлены на `.Accepts<ReplayFailedRequest>(isOptional: true, "application/json")`, а `ReplayDeliveryAsync`/`ReplayFailedForEndpointAsync` блокируют `endpoints -> deliveries` через `FOR SHARE` и обрабатывают `23503` (без `500` при гонке с retention);
+  - `RetentionCleanupService` и миграция `AddRetentionIndexes` (Major 3): добавлены частичный индекс `ix_deliveries_retention (created_at, id) WHERE status IN ('succeeded','failed')` и `ix_events_created_at (created_at, id)`; в SQL добавлены `ORDER BY created_at, id` и `FOR UPDATE OF ... SKIP LOCKED`, а конкурентный запуск нескольких `RetentionWorker` сериализован PostgreSQL advisory-блокировкой `pg_try_advisory_lock`/`pg_advisory_unlock` (исключён deadlock `40P01` по самоссылочному FK `deliveries.replay_of`);
+  - `DeliveryClaimer` / `DeliveryDispatcher` (Minor 1): в `ClaimSql` и `ProbeClaimSql` добавлен фильтр `attempt_count < @max_attempts` + `FailExpiredMaxAttemptDeliveriesAsync` (`failed` / `lease_expired_max_attempts`); в `ReleaseTimedOutShutdownAttemptAsync` отменённая по drain-таймауту попытка при `attempt_count >= MaxAttempts` переводится в `failed` (`shutdown_timeout`) с записью `delivery_attempts`, а при наличии попыток — в `pending` с расчётом backoff, при сохранении `ReleaseUnstartedLeaseAsync` с откатом `attempt_count`;
+  - `WorkerHost` / `DatabaseSchemaWaiter` / `RetentionWorker` (Minor 2, Minor 3): вычисление `HostOptions.ShutdownTimeout` переведено на ленивую конфигурацию поверх `IConfigureOptions<WorkerOptions>`/`IPostConfigureOptions<WorkerOptions>` (работает после `AddInMemoryCollection` и `Configure<WorkerOptions>` без преждевременной валидации в `Build()`); общая логика ожидания схемы БД вынесена в `DatabaseSchemaWaiter` с логированием на уровне `Warning` (убран пустой `catch` в `RetentionWorker`);
+  - добавлены 4 unit-теста (`DeliveryOptions.MaxBulkReplayCount`) и 18 интеграционных тестов: сквозной `CircuitBreaker_LiveDeliveryDispatcher_*` на живом `DeliveryDispatcher`, проверка счётчика `hookrelay.endpoints.circuit_opened` через `MeterListener` (включая `LeaseLost = 0`), два воркера на 40 endpoint'ах / 400 доставках, проверка ветки `revertAttemptCount: true`, финального drain-таймаута и ядовитых доставок, 2 параллельных `RetentionCleanupService` + проверка разблокировки advisory lock, гонка replay vs retention, chunked `415`/`413`/`422`, логи `Worker` при ротации секрета, тесты `HostOptions.ShutdownTimeout`, `CircuitOptions` в `OptionsStartupTests` и маршруты этапа 4 в `/openapi/v1.json`.
+- Планы `EXPLAIN` (PostgreSQL 17, тестовая БД):
+  - `ClaimSql`: `Update on deliveries d` → `CTE due` (`Limit` → `Nested Loop`: `Sort (d0.next_attempt_at)` поверх `endpoints e` LEFT JOIN `w` и `Limit 1 Index Scan ix_deliveries_endpoint_due d0` + `Subquery Scan on picked` (`Limit` → `LockRows` → `Index Scan using ix_deliveries_endpoint_due d1`));
+  - `DeleteDeliveriesBatchSql`: `Delete on deliveries d` → `CTE target` (`Limit` → `LockRows` → `Index Scan using ix_deliveries_retention`);
+  - `DeleteEventsBatchSql`: `Delete on events e` → `CTE target` (`Limit` → `LockRows` → `Sort` → `Hash Right Anti Join` по `ix_deliveries_event_id` и `Bitmap Index Scan on ix_events_created_at`).
+- Пакеты: новых пакетов не добавлялось; проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
+- Следующий шаг: приёмка владельцем, локальный коммит этапа 4 и переход к этапу 5 («Наблюдаемость и эксплуатация»).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build` (3 прогона подряд, 431/431 зелёные), `dotnet list package --vulnerable --include-transitive`.
+
+### 2026-12-07 — Этап 4 — Надёжность и защита
+- Сделано:
+  - согласован и принят [ADR-0004](adr/0004-circuit-breaker.md), синхронизированы разделы 3, 6 и 8 [ARCHITECTURE.md](ARCHITECTURE.md), добавлена миграция `AddCircuitBreakerIndexes` (`ix_deliveries_endpoint_due`, `ix_endpoints_circuit_open`);
+  - в `HookRelay.Core` добавлены `CircuitOptions` (`10 / 300 / 3600 / 5`), `RetentionOptions` (`30 / 1000 / 60`), поля `WorkerOptions` (`ProbePollIntervalMilliseconds = 5000`, `ShutdownDrainTimeoutSeconds = 30`), `CircuitBreakerPolicy` и `RetryAfterPolicy`;
+  - в `HookRelay.Infrastructure` реализованы `SsrfConnectGuard` (`SocketsHttpHandler.ConnectCallback` + `SsrfBlockedException` и исход `Blocked`), обновлён `WebhookSender` (`Retry-After` для `429`/`503`), переписан `DeliveryClaimer` (`LATERAL` admission control + `ProbeClaimSql` с fencing-токеном `probe_locked_until = d.locked_until` + `ReleaseLeaseAsync`), обновлены `DeliveryResultWriter` (`CircuitBreakerPolicy`, `RetryAfterPolicy`, счётчик `hookrelay.endpoints.circuit_opened`) и `EndpointService` (полный сброс при `PATCH enabled=true/false`, `RotateSecretAsync`, `SendTestEventAsync`), добавлены `DeliveryReplayService` и `RetentionCleanupService`;
+  - в `HookRelay.Worker` реализованы динамический `EndpointConcurrencyLimiter`, шаг half-open probe и graceful shutdown (`FR-D11`) в `DeliveryDispatcher`, а также `RetentionWorker`;
+  - в `HookRelay.Api` добавлены `POST /v1/deliveries/{id}/replay`, `POST /v1/endpoints/{id}/replay-failed`, `POST /v1/endpoints/{id}/rotate-secret`, `POST /v1/endpoints/{id}/test`, обновлены `docs/API.md` и `requests.http`;
+  - добавлены 34 unit-теста (`CircuitBreakerPolicyTests`, `RetryAfterPolicyTests`, `EndpointConcurrencyLimiterTests`, `WebhookSenderTests`, `OptionsValidationTests`) и 24 интеграционных теста (`SsrfProtectionTests`, `CircuitBreakerTests`, `ReliabilityTests`, `DeliveryEndpointsTests`, `EndpointEndpointsTests`, `TenantIsolationTests`, `RetentionCleanupTests`, `SchemaMigrationTests`, `WorkerStartupTests`), включая тест аварийного обрыва воркера и восстановления через истечение lease.
+- Планы `EXPLAIN` (PostgreSQL 17, тестовая БД):
+  - `ClaimSql`: `Update on deliveries d` → `CTE due` (`Limit` → `Sort` → `Nested Loop`: `Nested Loop Left Join` (`Seq Scan on endpoints e` + `Function Scan on w`) + `Subquery Scan on picked` (`Limit` → `LockRows` (`FOR UPDATE OF d1 SKIP LOCKED`) → `Index Scan using ix_deliveries_endpoint_due`)) → `Nested Loop` (`CTE Scan on due` + `Index Scan using pk_deliveries`);
+  - `ProbeClaimSql`: `Update on deliveries d` → `CTE due_endpoints` (`Limit` → `LockRows` → `Nested Loop Semi Join`: `Index Scan using ix_endpoints_circuit_open` + `Bitmap Index Scan on ix_deliveries_endpoint_due`) → `CTE picked_probes` (`Limit` → `LockRows` → `Index Scan using ix_deliveries_endpoint_due`) → `CTE locked_endpoints` (`Update on endpoints`) → `Index Scan using pk_deliveries`.
+- Решения: [ADR-0004](adr/0004-circuit-breaker.md); включены все `(S)`-задачи этапа 4 (`FR-E2`, `FR-D8`, `FR-E3`, `FR-B4`, `FR-B5`, `FR-F4`); при replay/ping удалённый endpoint (`deleted_at IS NOT NULL`) возвращает `404 Not Found`, отключённый (`disabled`) — `403 Forbidden` (отражено в `docs/API.md`).
+- Пакеты: новых пакетов не добавлялось; проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
+- Следующий шаг: независимое ревью этапа 4 и ручная проверка владельцем (`ADR-0004`, half-open probe, тест аварийного восстановления, ручной сценарий с `SampleReceiver`), локальный коммит и переход к этапу 5 («Наблюдаемость и эксплуатация»).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build` (3 прогона подряд, 409/409 зелёные), `dotnet list package --vulnerable --include-transitive`.
 
 ### 2026-12-07 — Ревью и доработка этапа 3
 - Сделано: устранены все 4 Major и 5 Minor замечаний по итогам независимого ревью этапа 3:
@@ -67,7 +99,7 @@
   - в `HookRelay.Api` добавлены контракты и маршруты `/v1/events` (`POST`, `GET`, `GET /{id}`), ограничение размера запроса и возврат `413 Payload Too Large` (RFC 9457) при превышении; дополнен `requests.http`;
   - добавлены 21 unit-тест (`EventValidatorTests`) и 9 интеграционных тестов (`EventEndpointsTests`, `TenantIsolationTests`): гонка 50 параллельных запросов с одним `Idempotency-Key`, fan-out на разные подписки и статусы, откат транзакции при сбое между вставками `events` и `deliveries`, лимит `413`, `traceparent`, пагинация и изоляция tenant'ов.
 - Решения: по согласованию с владельцем `GET /v1/events` возвращает краткие элементы без `payload` (`EventSummaryResponse` с `deliveriesCount`), `GET /v1/events/{id}` возвращает полный `payload` и агрегированную сводку `deliveries: { total, pending, inFlight, succeeded, failed }`, превышение размера во всех случаях возвращает `413 Payload Too Large`, а `(S)`-задачи `FR-A5` и `FR-C6` перенесены в этап 7.
-- Пакеты: новых пакетов не добавлялось.
+- Пакеты: новых пакетов не добавлялось; проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
 - Проблемы и техдолг: проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
 - Следующий шаг: после ревью и проверки владельцем зафиксировать изменения локальным коммитом и перейти к этапу 3 («Диспетчер (MVP)»).
 - Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release` (229/229 зелёные), `dotnet list package --vulnerable --include-transitive`, сценарий из `requests.http` при запущенном `docker compose up -d`.
@@ -148,6 +180,7 @@
 - В `ApiKeyService.RevokeApiKeyAsync` по согласованию с владельцем допущен параметризованный `ExecuteSqlInterpolatedAsync("SELECT 1 FROM tenants WHERE id = {tenantId} FOR UPDATE")` (сверх `claim`/`cleanup` в `AGENTS.md`) для сериализации отзыва ключей поверх конкурентных `READ COMMITTED`-обновлений `last_used_at` при аутентификации.
 - В `EventService.IngestEventAsync` по согласованию с владельцем допущен параметризованный `FromSqlInterpolated("SELECT * FROM endpoints ... FOR SHARE")` (сверх `claim`/`cleanup` в `AGENTS.md`) для сериализации fan-out с конкурентным `DELETE`/`PATCH` endpoint'а без блокировки параллельных `POST /v1/events`.
 - Для этапа 3 по согласованию с владельцем: `DeliveryOptions.BackoffBaseSeconds` и `BackoffCapSeconds` переведены в `double` (с сохранением значений по умолчанию `5.0` и `3600.0`), в `WorkerOptions` добавлены `ClaimPollIntervalMilliseconds` (500) и `DatabaseReadyRetrySeconds` (2), Data Protection в `Api` и `Worker` настроен с общим `SetApplicationName("HookRelay")`, `GET /v1/deliveries` возвращает краткие элементы без `attempts` (отражено в `docs/API.md`).
+- Для этапа 4 ([ADR-0004](adr/0004-circuit-breaker.md)) по согласованию с владельцем: добавлены `Circuit:MaxTripsBeforeDisable` (5), `Worker:ProbePollIntervalMilliseconds` (5000), `Worker:ShutdownDrainTimeoutSeconds` (30) и `Delivery:MaxBulkReplayCount` (1000); время расписания (`next_attempt_at`, `circuit_open_until`) сравнивается с `@now` из `TimeProvider`, а короткие lease (`locked_until`, `probe_locked_until`) — строго с `now()` БД (синхронизировано в `docs/ARCHITECTURE.md`); при `replay`/`replay-failed`/`test` удалённый endpoint возвращает `404 Not Found`, неудалённый `disabled` endpoint — `403 Forbidden`, а превышение `MaxBulkReplayCount` — `422 Unprocessable Entity` (отражено в `docs/API.md`); допущены параметризованные `FromSqlInterpolated(... FOR SHARE/FOR UPDATE)` в `DeliveryResultWriter`, `DeliveryReplayService` и `EndpointService.SendTestEventAsync`, а также сессионная advisory-блокировка `pg_try_advisory_lock`/`pg_advisory_unlock` в `RetentionCleanupService` для исключения `40P01` при конкурентной очистке таблиц с самоссылочным `deliveries.replay_of`.
 
 ## Вопросы к владельцу
 

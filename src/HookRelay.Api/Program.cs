@@ -49,6 +49,11 @@ builder.Services
     .BindConfiguration(DeliveryOptions.SectionName)
     .ValidateDataAnnotations();
 
+builder.Services
+    .AddOptionsWithValidateOnStart<CircuitOptions>()
+    .BindConfiguration(CircuitOptions.SectionName)
+    .ValidateDataAnnotations();
+
 builder.Services.AddDataProtection()
     .SetApplicationName("HookRelay");
 builder.Services.AddProblemDetails();

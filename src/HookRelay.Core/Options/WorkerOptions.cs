@@ -14,5 +14,11 @@ public sealed class WorkerOptions
 
     [Range(1, 300)]
     public int DatabaseReadyRetrySeconds { get; set; } = 2;
+
+    [Range(50, 60_000)]
+    public int ProbePollIntervalMilliseconds { get; set; } = 5000;
+
+    [Range(1, 300)]
+    public int ShutdownDrainTimeoutSeconds { get; set; } = 30;
 }
 

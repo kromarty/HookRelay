@@ -215,6 +215,29 @@ public sealed class OptionsValidationTests
         results.ShouldBeEmpty();
         options.AllowHttp.ShouldBeFalse();
         options.AllowPrivateNetworks.ShouldBeFalse();
+        options.MaxBulkReplayCount.ShouldBe(1000);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(100_000, true)]
+    [InlineData(100_001, false)]
+    public void DeliveryOptions_MaxBulkReplayCountBounds_ValidatedCorrectly(int maxCount, bool expectedValid)
+    {
+        var options = new DeliveryOptions
+        {
+            MaxBulkReplayCount = maxCount
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBe(expectedValid);
     }
 
     [Fact]
@@ -297,6 +320,129 @@ public sealed class OptionsValidationTests
             validateAllProperties: true);
 
         isValid.ShouldBe(expectedValid);
+    }
+
+    [Fact]
+    public void CircuitOptions_DefaultValues_AreValid()
+    {
+        var options = new CircuitOptions();
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeTrue();
+        results.ShouldBeEmpty();
+        options.FailureThreshold.ShouldBe(10);
+        options.CooldownSeconds.ShouldBe(300);
+        options.MaxCooldownSeconds.ShouldBe(3600);
+        options.MaxTripsBeforeDisable.ShouldBe(5);
+    }
+
+    [Fact]
+    public void CircuitOptions_MaxCooldownLessThanCooldown_FailsValidation()
+    {
+        var options = new CircuitOptions
+        {
+            CooldownSeconds = 600,
+            MaxCooldownSeconds = 300
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(CircuitOptions.MaxCooldownSeconds)));
+    }
+
+    [Theory]
+    [InlineData(29)]
+    [InlineData(86_401)]
+    public void CircuitOptions_CooldownOutOfRange_FailsValidation(int cooldownSeconds)
+    {
+        var options = new CircuitOptions
+        {
+            CooldownSeconds = cooldownSeconds,
+            MaxCooldownSeconds = 3600
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(CircuitOptions.CooldownSeconds)));
+    }
+
+    [Fact]
+    public void RetentionOptions_DefaultValues_AreValid()
+    {
+        var options = new RetentionOptions();
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeTrue();
+        results.ShouldBeEmpty();
+        options.Days.ShouldBe(30);
+        options.BatchSize.ShouldBe(1000);
+        options.IntervalMinutes.ShouldBe(60);
+    }
+
+    [Theory]
+    [InlineData(49)]
+    [InlineData(60_001)]
+    public void WorkerOptions_ProbePollIntervalOutOfRange_FailsValidation(int intervalMs)
+    {
+        var options = new WorkerOptions
+        {
+            ProbePollIntervalMilliseconds = intervalMs
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.ProbePollIntervalMilliseconds)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(301)]
+    public void WorkerOptions_ShutdownDrainTimeoutOutOfRange_FailsValidation(int timeoutSeconds)
+    {
+        var options = new WorkerOptions
+        {
+            ShutdownDrainTimeoutSeconds = timeoutSeconds
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.ShutdownDrainTimeoutSeconds)));
     }
 }
 

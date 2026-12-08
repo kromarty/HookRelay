@@ -59,6 +59,10 @@ internal sealed class DeliveryConfiguration : IEntityTypeConfiguration<Delivery>
             .HasDatabaseName("ix_deliveries_due")
             .HasFilter("status IN ('pending','in_flight')");
 
+        builder.HasIndex(d => new { d.EndpointId, d.NextAttemptAt })
+            .HasDatabaseName("ix_deliveries_endpoint_due")
+            .HasFilter("status IN ('pending','in_flight')");
+
         builder.HasIndex(d => d.LockedUntil)
             .HasDatabaseName("ix_deliveries_inflight_lease")
             .HasFilter("status = 'in_flight'");
@@ -70,6 +74,10 @@ internal sealed class DeliveryConfiguration : IEntityTypeConfiguration<Delivery>
         builder.HasIndex(d => new { d.EndpointId, d.Id })
             .HasDatabaseName("ix_deliveries_endpoint")
             .IsDescending(false, true);
+
+        builder.HasIndex(d => new { d.CreatedAt, d.Id })
+            .HasDatabaseName("ix_deliveries_retention")
+            .HasFilter("status IN ('succeeded','failed')");
     }
 
     private static string ToDatabaseValue(DeliveryStatus status) => status switch

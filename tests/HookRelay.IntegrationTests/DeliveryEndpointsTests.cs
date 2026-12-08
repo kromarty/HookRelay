@@ -3,8 +3,20 @@ using System.Net.Http.Json;
 using HookRelay.Api.Contracts;
 using HookRelay.Core.Entities;
 using HookRelay.Infrastructure.Persistence;
+using HookRelay.Worker;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Shouldly;
 
 namespace HookRelay.IntegrationTests;
@@ -277,6 +289,344 @@ public sealed class DeliveryEndpointsTests : IAsyncLifetime
         using var response = await client.GetAsync(new Uri($"/v1/deliveries/{Guid.NewGuid()}", UriKind.Relative));
         response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
         response.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+    }
+
+    [Theory]
+    [InlineData(DeliveryStatus.Succeeded)]
+    [InlineData(DeliveryStatus.Failed)]
+    public async Task ReplayDelivery_CompletedDelivery_CreatesPendingReplayAndDelivers(DeliveryStatus initialStatus)
+    {
+        var receivedDeliveryIds = new List<string>();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        var receiverApp = builder.Build();
+        receiverApp.MapPost("/hook", ctx =>
+        {
+            receivedDeliveryIds.Add(ctx.Request.Headers["HookRelay-Id"].ToString());
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            return Task.CompletedTask;
+        });
+        await receiverApp.StartAsync();
+        await using var receiverScope = receiverApp;
+
+        var baseAddress = receiverApp.Services
+            .GetRequiredService<IServer>()
+            .Features
+            .Get<IServerAddressesFeature>()!
+            .Addresses
+            .Single();
+        var webhookUri = new Uri(new Uri(baseAddress), "/hook");
+
+        using var apiFactory = _fixture.Factory.WithWebHostBuilder(b =>
+        {
+            b.UseSetting("Delivery:AllowHttp", "true");
+            b.UseSetting("Delivery:AllowPrivateNetworks", "true");
+        });
+        using var client = apiFactory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Replay Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(webhookUri.ToString(), "Replay EP", ["*"], 8, true));
+        var endpoint = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        var now = DateTimeOffset.UtcNow;
+        var eventId = Guid.CreateVersion7(now);
+        var originalId = Guid.CreateVersion7(now);
+
+        await using (var scope = apiFactory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            db.Events.Add(new WebhookEvent
+            {
+                Id = eventId,
+                TenantId = tenant.Id,
+                EventType = "order.replayed",
+                Payload = """{"id":42}""",
+                CreatedAt = now
+            });
+            db.Deliveries.Add(new Delivery
+            {
+                Id = originalId,
+                TenantId = tenant.Id,
+                EventId = eventId,
+                EndpointId = endpoint.Id,
+                Status = initialStatus,
+                AttemptCount = initialStatus == DeliveryStatus.Failed ? 8 : 1,
+                LastStatusCode = initialStatus == DeliveryStatus.Failed ? 500 : 200,
+                CreatedAt = now,
+                CompletedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var replayResp = await client.PostAsync(new Uri($"/v1/deliveries/{originalId}/replay", UriKind.Relative), null);
+        replayResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var replay = (await replayResp.Content.ReadFromJsonAsync<ReplayDeliveryResponse>())!;
+        replay.ReplayOf.ShouldBe(originalId);
+        replay.DeliveryId.ShouldNotBe(originalId);
+
+        var workerBuilder = WorkerHost.CreateBuilder();
+        workerBuilder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = _fixture.ConnectionString,
+            ["Delivery:AllowHttp"] = "true",
+            ["Delivery:AllowPrivateNetworks"] = "true",
+            ["Worker:ClaimPollIntervalMilliseconds"] = "25",
+            ["Worker:DatabaseReadyRetrySeconds"] = "1"
+        });
+        using var workerHost = workerBuilder.Build();
+        await workerHost.StartAsync();
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        DeliveryDetailsResponse? details = null;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            using var dResp = await client.GetAsync(new Uri($"/v1/deliveries/{replay.DeliveryId}", UriKind.Relative));
+            details = await dResp.Content.ReadFromJsonAsync<DeliveryDetailsResponse>();
+            if (details?.Status == "succeeded")
+            {
+                break;
+            }
+
+            await Task.Delay(25);
+        }
+
+        await workerHost.StopAsync(CancellationToken.None);
+
+        details.ShouldNotBeNull();
+        details.Status.ShouldBe("succeeded");
+        details.ReplayOf.ShouldBe(originalId);
+        receivedDeliveryIds.ShouldBe([replay.DeliveryId.ToString("D")]);
+    }
+
+    [Theory]
+    [InlineData(DeliveryStatus.Pending)]
+    [InlineData(DeliveryStatus.InFlight)]
+    public async Task ReplayDelivery_UncompletedDelivery_Returns409Conflict(DeliveryStatus activeStatus)
+    {
+        using var client = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Replay Conflict Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/hook", "Hook", ["*"], 8, true));
+        var endpoint = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        var now = DateTimeOffset.UtcNow;
+        var eventId = Guid.CreateVersion7(now);
+        var deliveryId = Guid.CreateVersion7(now);
+
+        await using (var scope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            db.Events.Add(new WebhookEvent
+            {
+                Id = eventId,
+                TenantId = tenant.Id,
+                EventType = "order.pending",
+                Payload = """{"id":1}""",
+                CreatedAt = now
+            });
+            db.Deliveries.Add(new Delivery
+            {
+                Id = deliveryId,
+                TenantId = tenant.Id,
+                EventId = eventId,
+                EndpointId = endpoint.Id,
+                Status = activeStatus,
+                AttemptCount = activeStatus == DeliveryStatus.InFlight ? 1 : 0,
+                NextAttemptAt = activeStatus == DeliveryStatus.Pending ? now : null,
+                LockedBy = activeStatus == DeliveryStatus.InFlight ? "w1" : null,
+                LockedUntil = activeStatus == DeliveryStatus.InFlight ? now.AddSeconds(60) : null,
+                CreatedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using var response = await client.PostAsync(new Uri($"/v1/deliveries/{deliveryId}/replay", UriKind.Relative), null);
+        response.StatusCode.ShouldBe(HttpStatusCode.Conflict);
+        response.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+    }
+
+    [Fact]
+    public async Task ReplayDelivery_DisabledOrDeletedEndpoint_Returns403Or404()
+    {
+        using var client = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Replay Endpoint State Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var disabledEpResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/disabled", "Disabled", ["*"], 8, false));
+        var disabledEp = (await disabledEpResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        using var deletedEpResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/deleted", "Deleted", ["*"], 8, true));
+        var deletedEp = (await deletedEpResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        var now = DateTimeOffset.UtcNow;
+        var eventId = Guid.CreateVersion7(now);
+        var disabledDeliveryId = Guid.CreateVersion7(now);
+        var deletedDeliveryId = Guid.CreateVersion7(now);
+
+        await using (var scope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            db.Events.Add(new WebhookEvent
+            {
+                Id = eventId,
+                TenantId = tenant.Id,
+                EventType = "order.state",
+                Payload = """{"id":1}""",
+                CreatedAt = now
+            });
+            db.Deliveries.AddRange(
+                new Delivery
+                {
+                    Id = disabledDeliveryId,
+                    TenantId = tenant.Id,
+                    EventId = eventId,
+                    EndpointId = disabledEp.Id,
+                    Status = DeliveryStatus.Failed,
+                    AttemptCount = 8,
+                    CreatedAt = now,
+                    CompletedAt = now
+                },
+                new Delivery
+                {
+                    Id = deletedDeliveryId,
+                    TenantId = tenant.Id,
+                    EventId = eventId,
+                    EndpointId = deletedEp.Id,
+                    Status = DeliveryStatus.Succeeded,
+                    AttemptCount = 1,
+                    CreatedAt = now,
+                    CompletedAt = now
+                });
+            await db.SaveChangesAsync();
+        }
+
+        using var delEpResp = await client.DeleteAsync(new Uri($"/v1/endpoints/{deletedEp.Id}", UriKind.Relative));
+        delEpResp.StatusCode.ShouldBe(HttpStatusCode.NoContent);
+
+        using var disabledReplayResp = await client.PostAsync(
+            new Uri($"/v1/deliveries/{disabledDeliveryId}/replay", UriKind.Relative),
+            null);
+        disabledReplayResp.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        disabledReplayResp.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+
+        using var deletedReplayResp = await client.PostAsync(
+            new Uri($"/v1/deliveries/{deletedDeliveryId}/replay", UriKind.Relative),
+            null);
+        deletedReplayResp.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        deletedReplayResp.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+    }
+
+    [Fact]
+    public async Task ReplayAndBulkReplay_ConcurrentWithRetentionCleanup_NeverReturn500()
+    {
+        using var client = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Replay Retention Race Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest("https://example.com/race-retention", "Race Retention EP", ["*"], 8, true));
+        var ep = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        var now = new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
+        var oldTime = now.AddDays(-35);
+        const int count = 40;
+        var deliveryIds = new List<Guid>(count);
+
+        await using (var setupScope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = setupScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            var events = new List<WebhookEvent>(count);
+            var deliveries = new List<Delivery>(count);
+
+            for (var i = 0; i < count; i++)
+            {
+                var ts = oldTime.AddSeconds(i);
+                var evId = Guid.CreateVersion7(ts);
+                var delId = Guid.CreateVersion7(ts);
+                deliveryIds.Add(delId);
+                events.Add(new WebhookEvent
+                {
+                    Id = evId,
+                    TenantId = tenant.Id,
+                    EventType = "race.ret",
+                    Payload = "{}",
+                    CreatedAt = ts
+                });
+                deliveries.Add(new Delivery
+                {
+                    Id = delId,
+                    TenantId = tenant.Id,
+                    EventId = evId,
+                    EndpointId = ep.Id,
+                    Status = DeliveryStatus.Failed,
+                    AttemptCount = 8,
+                    CreatedAt = ts,
+                    CompletedAt = ts.AddSeconds(1)
+                });
+            }
+
+            db.Events.AddRange(events);
+            db.Deliveries.AddRange(deliveries);
+            await db.SaveChangesAsync();
+        }
+
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var retentionTask = Task.Run(async () =>
+        {
+            await using var retScope = _fixture.Factory.Services.CreateAsyncScope();
+            var db = retScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            var cleanup = new RetentionCleanupService(
+                db,
+                Options.Create(new Core.Options.RetentionOptions { Days = 30, BatchSize = 5, IntervalMinutes = 60 }),
+                new FakeTimeProvider(now),
+                NullLogger<RetentionCleanupService>.Instance);
+            await barrier.Task;
+            await cleanup.CleanupAsync();
+        });
+
+        var singleReplayTasks = deliveryIds.Select(id => Task.Run(async () =>
+        {
+            using var replayClient = _fixture.Factory.CreateClient();
+            replayClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+            await barrier.Task;
+            using var resp = await replayClient.PostAsync(
+                new Uri($"/v1/deliveries/{id}/replay", UriKind.Relative),
+                null);
+            return resp.StatusCode;
+        })).ToArray();
+
+        var bulkReplayTask = Task.Run(async () =>
+        {
+            using var bulkClient = _fixture.Factory.CreateClient();
+            bulkClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+            await barrier.Task;
+            using var resp = await bulkClient.PostAsync(
+                new Uri($"/v1/endpoints/{ep.Id}/replay-failed", UriKind.Relative),
+                null);
+            return resp.StatusCode;
+        });
+
+        barrier.SetResult();
+        await retentionTask;
+        var singleStatuses = await Task.WhenAll(singleReplayTasks);
+        var bulkStatus = await bulkReplayTask;
+
+        singleStatuses.ShouldAllBe(s => s == HttpStatusCode.Accepted || s == HttpStatusCode.NotFound);
+        bulkStatus.ShouldBe(HttpStatusCode.Accepted);
     }
 }
 

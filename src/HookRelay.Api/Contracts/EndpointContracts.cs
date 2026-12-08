@@ -55,6 +55,21 @@ public sealed record EndpointDetailsResponse(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt);
 
+public sealed record RotateEndpointSecretResponse(
+    string Secret,
+    DateTimeOffset PreviousSecretExpiresAt);
+
+public sealed record SendTestEventResponse(
+    Guid EventId,
+    Guid DeliveryId);
+
+public sealed record ReplayFailedRequest(
+    DateTimeOffset? From,
+    DateTimeOffset? To);
+
+public sealed record ReplayFailedResponse(
+    int Replayed);
+
 internal static class EndpointContractMappings
 {
     public static string FormatStatus(EndpointStatus status) => status switch

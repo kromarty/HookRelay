@@ -15,7 +15,8 @@
 |---|---|
 | 400 | Невалидный JSON или параметры |
 | 401 | Нет или неверный ключ |
-| 404 | Ресурс не найден (или принадлежит другому tenant'у) |
+| 403 | Операция запрещена состоянием ресурса (например, endpoint в статусе `disabled`) |
+| 404 | Ресурс не найден (принадлежит другому tenant'у или endpoint удалён) |
 | 409 | Конфликт состояния (например, replay незавершённой delivery) |
 | 413 | Тело запроса больше допустимого |
 | 422 | Ошибка валидации (поля в `errors`) |
@@ -79,7 +80,24 @@
 | `DELETE` | `/v1/endpoints/{id}` | Удалить. Незавершённые deliveries переводятся в `failed` с причиной `endpoint_deleted` |
 | `POST` | `/v1/endpoints/{id}/rotate-secret` | (S) Новый секрет в ответе; старый валиден 24 ч |
 | `POST` | `/v1/endpoints/{id}/test` | (S) Отправить событие `hookrelay.ping` |
-| `POST` | `/v1/endpoints/{id}/replay-failed` | (S) Массовый replay `failed` за период `{ "from": "...", "to": "..." }` |
+| `POST` | `/v1/endpoints/{id}/replay-failed` | (S) Массовый replay `failed` (необязательное тело `{ "from": "...", "to": "..." }`, до `Delivery:MaxBulkReplayCount` — по умолчанию 1000) |
+
+`POST /v1/endpoints/{id}/rotate-secret` → `200 OK`:
+```json
+{ "secret": "whsec_new...", "previousSecretExpiresAt": "2026-12-01T12:00:00Z" }
+```
+
+`POST /v1/endpoints/{id}/test` → `202 Accepted` (`403 Forbidden`, если endpoint `disabled`; `404 Not Found`, если удалён):
+```json
+{ "eventId": "0194f2c8-…", "deliveryId": "0194f2c8-…" }
+```
+
+`POST /v1/endpoints/{id}/replay-failed` → `202 Accepted`:
+- Необязательное JSON-тело `{ "from": "...", "to": "..." }` (ограничено 4 КБ — `413 Payload Too Large`; при непустом теле обязателен `Content-Type: application/json`, иначе `415 Unsupported Media Type`).
+- `403 Forbidden`, если endpoint `disabled`; `404 Not Found`, если удалён; `422 Unprocessable Entity`, если под фильтр попало больше `Delivery:MaxBulkReplayCount` (по умолчанию 1000) доставок.
+```json
+{ "replayed": 12 }
+```
 
 ## 5. События
 
@@ -204,6 +222,8 @@
 ### `POST /v1/deliveries/{id}/replay`
 `202 Accepted`: `{ "deliveryId": "<новая delivery>", "replayOf": "<исходная>" }`.
 `409 Conflict`, если исходная delivery ещё не завершена.
+`403 Forbidden`, если endpoint в статусе `disabled`.
+`404 Not Found`, если delivery или endpoint не найдены (включая мягко удалённый endpoint).
 
 ## 7. Формат вебхука (то, что получает Receiver)
 

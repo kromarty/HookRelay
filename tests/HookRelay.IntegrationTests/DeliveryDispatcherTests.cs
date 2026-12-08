@@ -560,16 +560,37 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
             await db.SaveChangesAsync();
         }
 
-        await WaitUntilAsync(async () =>
+        try
         {
-            await using var conn = new NpgsqlConnection(_fixture.ConnectionString);
-            await conn.OpenAsync();
-            await using var cmd = new NpgsqlCommand(
-                "SELECT COUNT(*) FROM deliveries WHERE status = 'succeeded';",
-                conn);
-            var count = (long)(await cmd.ExecuteScalarAsync())!;
-            return count == totalDeliveries;
-        }, TimeSpan.FromSeconds(45), "Not all 1000 deliveries succeeded within timeout.");
+            await WaitUntilAsync(async () =>
+            {
+                await using var conn = new NpgsqlConnection(_fixture.ConnectionString);
+                await conn.OpenAsync();
+                await using var cmd = new NpgsqlCommand(
+                    "SELECT COUNT(*) FROM deliveries WHERE status = 'succeeded';",
+                    conn);
+                var count = (long)(await cmd.ExecuteScalarAsync())!;
+                return count == totalDeliveries;
+            }, TimeSpan.FromSeconds(45), "Not all 1000 deliveries succeeded within timeout.");
+        }
+        catch (TimeoutException)
+        {
+            await using var diagConn = new NpgsqlConnection(_fixture.ConnectionString);
+            await diagConn.OpenAsync();
+            await using var diagCmd = new NpgsqlCommand(
+                "SELECT status, COUNT(*) FROM deliveries GROUP BY status;",
+                diagConn);
+            await using var r = await diagCmd.ExecuteReaderAsync();
+            var breakdown = new List<string>();
+            while (await r.ReadAsync())
+            {
+                breakdown.Add($"{r.GetString(0)}={r.GetInt64(1)}");
+            }
+
+            var errs1 = string.Join(" | ", logSink1.DetailedEntries.Where(e => e.Level >= LogEventLevel.Warning).Select(e => e.Message).Take(3));
+            var errs2 = string.Join(" | ", logSink2.DetailedEntries.Where(e => e.Level >= LogEventLevel.Warning).Select(e => e.Message).Take(3));
+            throw new TimeoutException($"Timeout waiting for 1000 deliveries. Breakdown=[{string.Join(", ", breakdown)}], received={receivedIds.Count}, w1Warn=[{errs1}], w2Warn=[{errs2}]");
+        }
 
         await workerHost1.StopAsync(CancellationToken.None);
         await workerHost2.StopAsync(CancellationToken.None);
@@ -596,6 +617,118 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
         {
             ((long)(await badAttemptCountCmd.ExecuteScalarAsync())!).ShouldBe(0L);
         }
+    }
+
+    [Fact]
+    public async Task Dispatch_TwoWorkersAnd40Endpoints400Deliveries_BothWorkersProcessWithoutStarvation()
+    {
+        var receivedIds = new ConcurrentQueue<string>();
+        var (receiverApp, webhookUri) = await StartHttpReceiverAsync(async (ctx, captured) =>
+        {
+            receivedIds.Enqueue(captured.DeliveryId!);
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            await ctx.Response.WriteAsync("ok", ctx.RequestAborted);
+        });
+
+        await using var receiverScope = receiverApp;
+        using var apiFactory = CreateLocalDeliveryApiFactory();
+        using var client = apiFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Multi-Endpoint Two Workers Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        const int endpointCount = 40;
+        const int deliveriesPerEndpoint = 10;
+        const int totalDeliveries = endpointCount * deliveriesPerEndpoint;
+
+        var now = DateTimeOffset.UtcNow;
+        await using (var scope = apiFactory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            var events = new List<WebhookEvent>(totalDeliveries);
+            var deliveries = new List<Delivery>(totalDeliveries);
+
+            for (var e = 0; e < endpointCount; e++)
+            {
+                using var epResp = await client.PostAsJsonAsync(
+                    "/v1/endpoints",
+                    new CreateEndpointRequest(webhookUri.ToString(), $"EP-{e}", ["*"], 8, true));
+                epResp.EnsureSuccessStatusCode();
+                var created = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+                for (var i = 0; i < deliveriesPerEndpoint; i++)
+                {
+                    var evId = Guid.CreateVersion7(now);
+                    events.Add(new WebhookEvent
+                    {
+                        Id = evId,
+                        TenantId = tenant.Id,
+                        EventType = "multi.item",
+                        Payload = $$$"""{"ep":{{{e}}},"seq":{{{i}}}}""",
+                        CreatedAt = now
+                    });
+
+                    deliveries.Add(new Delivery
+                    {
+                        Id = Guid.CreateVersion7(now),
+                        TenantId = tenant.Id,
+                        EventId = evId,
+                        EndpointId = created.Id,
+                        Status = DeliveryStatus.Pending,
+                        AttemptCount = 0,
+                        NextAttemptAt = now,
+                        CreatedAt = now
+                    });
+                }
+            }
+
+            db.Events.AddRange(events);
+            db.Deliveries.AddRange(deliveries);
+            await db.SaveChangesAsync();
+        }
+
+        var workerOverrides = new Dictionary<string, string?>
+        {
+            ["Delivery:ClaimBatchSize"] = "20",
+            ["Delivery:SenderConcurrency"] = "8",
+            ["Worker:ClaimPollIntervalMilliseconds"] = "20"
+        };
+
+        var logSink1 = new TestLogSink();
+        var logSink2 = new TestLogSink();
+        using var workerHost1 = BuildWorkerHost(workerOverrides, logSink1);
+        using var workerHost2 = BuildWorkerHost(workerOverrides, logSink2);
+
+        await workerHost1.StartAsync();
+        await workerHost2.StartAsync();
+
+        await WaitUntilAsync(async () =>
+        {
+            await using var conn = new NpgsqlConnection(_fixture.ConnectionString);
+            await conn.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                "SELECT COUNT(*) FROM deliveries WHERE status = 'succeeded';",
+                conn);
+            return (long)(await cmd.ExecuteScalarAsync())! == totalDeliveries;
+        }, TimeSpan.FromSeconds(45), "Not all 400 deliveries across 40 endpoints succeeded within timeout.");
+
+        await workerHost1.StopAsync(CancellationToken.None);
+        await workerHost2.StopAsync(CancellationToken.None);
+
+        logSink1.DetailedEntries.ShouldNotContain(e => e.Level >= LogEventLevel.Error);
+        logSink2.DetailedEntries.ShouldNotContain(e => e.Level >= LogEventLevel.Error);
+        logSink1.Entries.ShouldContain(e => e.Contains("claimed", StringComparison.Ordinal));
+        logSink2.Entries.ShouldContain(e => e.Contains("claimed", StringComparison.Ordinal));
+
+        receivedIds.Count.ShouldBe(totalDeliveries);
+        receivedIds.Distinct().Count().ShouldBe(totalDeliveries);
+
+        await using var verifyConn = new NpgsqlConnection(_fixture.ConnectionString);
+        await verifyConn.OpenAsync();
+        await using var badCmd = new NpgsqlCommand(
+            "SELECT COUNT(*) FROM deliveries WHERE attempt_count <> 1 OR status <> 'succeeded';",
+            verifyConn);
+        ((long)(await badCmd.ExecuteScalarAsync())!).ShouldBe(0L);
     }
 
     [Fact]
@@ -807,6 +940,10 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
             explainCmd.Parameters.Add(new NpgsqlParameter("batch", NpgsqlDbType.Integer) { Value = 50 });
             explainCmd.Parameters.Add(new NpgsqlParameter("worker_id", NpgsqlDbType.Text) { Value = "explain-worker" });
             explainCmd.Parameters.Add(new NpgsqlParameter("lease_seconds", NpgsqlDbType.Double) { Value = 60.0 });
+            explainCmd.Parameters.Add(new NpgsqlParameter("max_attempts", NpgsqlDbType.Integer) { Value = 8 });
+            explainCmd.Parameters.Add(new NpgsqlParameter("now", NpgsqlDbType.TimestampTz) { Value = now });
+            explainCmd.Parameters.Add(new NpgsqlParameter("in_flight_endpoint_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = Array.Empty<Guid>() });
+            explainCmd.Parameters.Add(new NpgsqlParameter("in_flight_counts", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = Array.Empty<int>() });
 
             var planLines = new List<string>();
             await using (var reader = await explainCmd.ExecuteReaderAsync())

@@ -11,6 +11,7 @@ public sealed partial class DeliveryDispatcher
     private static readonly TimeSpan ResultWriteGracePeriod = TimeSpan.FromSeconds(5);
 
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly EndpointConcurrencyLimiter _concurrencyLimiter;
     private readonly IOptions<DeliveryOptions> _deliveryOptions;
     private readonly IOptions<WorkerOptions> _workerOptions;
     private readonly TimeProvider _timeProvider;
@@ -19,12 +20,14 @@ public sealed partial class DeliveryDispatcher
     [ActivatorUtilitiesConstructor]
     public DeliveryDispatcher(
         IServiceScopeFactory scopeFactory,
+        EndpointConcurrencyLimiter concurrencyLimiter,
         IOptions<DeliveryOptions> deliveryOptions,
         IOptions<WorkerOptions> workerOptions,
         TimeProvider timeProvider,
         ILogger<DeliveryDispatcher> logger)
         : this(
             scopeFactory,
+            concurrencyLimiter,
             deliveryOptions,
             workerOptions,
             timeProvider,
@@ -35,6 +38,7 @@ public sealed partial class DeliveryDispatcher
 
     public DeliveryDispatcher(
         IServiceScopeFactory scopeFactory,
+        EndpointConcurrencyLimiter concurrencyLimiter,
         IOptions<DeliveryOptions> deliveryOptions,
         IOptions<WorkerOptions> workerOptions,
         TimeProvider timeProvider,
@@ -42,6 +46,7 @@ public sealed partial class DeliveryDispatcher
         string workerId)
     {
         ArgumentNullException.ThrowIfNull(scopeFactory);
+        ArgumentNullException.ThrowIfNull(concurrencyLimiter);
         ArgumentNullException.ThrowIfNull(deliveryOptions);
         ArgumentNullException.ThrowIfNull(workerOptions);
         ArgumentNullException.ThrowIfNull(timeProvider);
@@ -49,6 +54,7 @@ public sealed partial class DeliveryDispatcher
         ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
 
         _scopeFactory = scopeFactory;
+        _concurrencyLimiter = concurrencyLimiter;
         _deliveryOptions = deliveryOptions;
         _workerOptions = workerOptions;
         _timeProvider = timeProvider;
@@ -58,12 +64,15 @@ public sealed partial class DeliveryDispatcher
 
     public string WorkerId { get; }
 
-    public async Task RunAsync(CancellationToken stoppingToken)
+    public Task RunAsync(CancellationToken stoppingToken) =>
+        RunAsync(stoppingToken, CancellationToken.None);
+
+    public async Task RunAsync(CancellationToken stoppingToken, CancellationToken abortToken)
     {
         var deliveryOptions = _deliveryOptions.Value;
         var workerOptions = _workerOptions.Value;
 
-        var capacity = deliveryOptions.ClaimBatchSize * 2;
+        var capacity = Math.Max(deliveryOptions.ClaimBatchSize * 2, deliveryOptions.SenderConcurrency);
         var channel = Channel.CreateBounded<ClaimedDelivery>(new BoundedChannelOptions(capacity)
         {
             SingleWriter = true,
@@ -72,12 +81,39 @@ public sealed partial class DeliveryDispatcher
         });
 
         using var availableSlots = new SemaphoreSlim(capacity, capacity);
+        using var stopOrAbortCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, abortToken);
+        using var drainCts = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _timeProvider);
+        using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(drainCts.Token, abortToken);
+
+        var drainState = new DrainTimerState(
+            drainCts,
+            TimeSpan.FromSeconds(workerOptions.ShutdownDrainTimeoutSeconds));
+        using var stopRegistration = stoppingToken.Register(
+            static state =>
+            {
+                var s = (DrainTimerState)state!;
+                try
+                {
+                    s.Cts.CancelAfter(s.Timeout);
+                }
+                catch (ObjectDisposedException)
+                {
+                    // Dispatcher already exited.
+                }
+            },
+            drainState);
 
         LogDispatcherStarted(_logger, WorkerId, deliveryOptions.ClaimBatchSize, capacity, deliveryOptions.SenderConcurrency);
 
         var senderTasks = Enumerable
             .Range(0, deliveryOptions.SenderConcurrency)
-            .Select(_ => RunSenderLoopAsync(channel.Reader, availableSlots, stoppingToken))
+            .Select(_ => RunSenderLoopAsync(
+                channel.Reader,
+                availableSlots,
+                stoppingToken,
+                stopOrAbortCts.Token,
+                sendCts.Token,
+                abortToken))
             .ToArray();
 
         try
@@ -87,11 +123,12 @@ public sealed partial class DeliveryDispatcher
                 availableSlots,
                 deliveryOptions.ClaimBatchSize,
                 TimeSpan.FromMilliseconds(workerOptions.ClaimPollIntervalMilliseconds),
-                stoppingToken);
+                TimeSpan.FromMilliseconds(workerOptions.ProbePollIntervalMilliseconds),
+                stopOrAbortCts.Token);
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (stopOrAbortCts.IsCancellationRequested)
         {
-            // Expected on shutdown.
+            // Expected on shutdown or forced abort.
         }
         finally
         {
@@ -106,59 +143,70 @@ public sealed partial class DeliveryDispatcher
         SemaphoreSlim availableSlots,
         int batchSize,
         TimeSpan pollInterval,
-        CancellationToken stoppingToken)
+        TimeSpan probeInterval,
+        CancellationToken stopToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        var nextProbeAt = _timeProvider.GetUtcNow();
+
+        while (!stopToken.IsCancellationRequested)
         {
             var reservedSlots = 0;
 
             try
             {
-                await availableSlots.WaitAsync(stoppingToken);
+                await availableSlots.WaitAsync(stopToken);
                 reservedSlots = 1;
 
-                while (reservedSlots < batchSize && availableSlots.Wait(0, stoppingToken))
+                while (reservedSlots < batchSize && availableSlots.Wait(0, stopToken))
                 {
                     reservedSlots++;
                 }
 
                 var requestedCount = reservedSlots;
+                var totalClaimed = 0;
+                var now = _timeProvider.GetUtcNow();
 
-                IReadOnlyList<ClaimedDelivery> claimed;
                 await using (var scope = _scopeFactory.CreateAsyncScope())
                 {
                     var claimer = scope.ServiceProvider.GetRequiredService<DeliveryClaimer>();
-                    claimed = await claimer.ClaimBatchAsync(WorkerId, requestedCount, stoppingToken);
-                }
 
-                if (claimed.Count > 0)
-                {
-                    LogBatchClaimed(_logger, WorkerId, claimed.Count);
-                }
-
-                var unusedSlots = requestedCount - claimed.Count;
-                if (unusedSlots > 0)
-                {
-                    availableSlots.Release(unusedSlots);
-                    reservedSlots -= unusedSlots;
-                }
-
-                foreach (var item in claimed)
-                {
-                    if (!writer.TryWrite(item))
+                    if (now >= nextProbeAt)
                     {
-                        availableSlots.Release();
+                        nextProbeAt = now + probeInterval;
+                        await claimer.FailExpiredMaxAttemptDeliveriesAsync(batchSize, stopToken);
+                        var probes = await claimer.ClaimProbesAsync(WorkerId, requestedCount, stopToken);
+                        if (probes.Count > 0)
+                        {
+                            LogProbesClaimed(_logger, WorkerId, probes.Count);
+                            totalClaimed += EnqueueClaimed(writer, availableSlots, probes, ref reservedSlots);
+                        }
                     }
 
-                    reservedSlots--;
+                    var remainingSlots = requestedCount - totalClaimed;
+                    if (remainingSlots > 0 && !stopToken.IsCancellationRequested)
+                    {
+                        var snapshot = _concurrencyLimiter.GetClaimedCountsSnapshot();
+                        var claimed = await claimer.ClaimBatchAsync(WorkerId, remainingSlots, snapshot, stopToken);
+                        if (claimed.Count > 0)
+                        {
+                            LogBatchClaimed(_logger, WorkerId, claimed.Count);
+                            totalClaimed += EnqueueClaimed(writer, availableSlots, claimed, ref reservedSlots);
+                        }
+                    }
                 }
 
-                if (claimed.Count < requestedCount)
+                if (reservedSlots > 0)
                 {
-                    await Task.Delay(pollInterval, _timeProvider, stoppingToken);
+                    availableSlots.Release(reservedSlots);
+                    reservedSlots = 0;
+                }
+
+                if (totalClaimed < requestedCount)
+                {
+                    await Task.Delay(pollInterval, _timeProvider, stopToken);
                 }
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
             {
                 if (reservedSlots > 0)
                 {
@@ -175,34 +223,101 @@ public sealed partial class DeliveryDispatcher
                 }
 
                 LogClaimCycleFailed(_logger, WorkerId, ex);
-                await Task.Delay(pollInterval, _timeProvider, stoppingToken);
+                await Task.Delay(pollInterval, _timeProvider, stopToken);
             }
         }
+    }
+
+    private int EnqueueClaimed(
+        ChannelWriter<ClaimedDelivery> writer,
+        SemaphoreSlim availableSlots,
+        IReadOnlyList<ClaimedDelivery> items,
+        ref int reservedSlots)
+    {
+        var enqueued = 0;
+        foreach (var item in items)
+        {
+            _concurrencyLimiter.RegisterClaimed(item.EndpointId, item.MaxConcurrency);
+            if (!writer.TryWrite(item))
+            {
+                _concurrencyLimiter.UnregisterClaimed(item.EndpointId);
+                availableSlots.Release();
+            }
+            else
+            {
+                enqueued++;
+            }
+
+            reservedSlots--;
+        }
+
+        return enqueued;
     }
 
     private async Task RunSenderLoopAsync(
         ChannelReader<ClaimedDelivery> reader,
         SemaphoreSlim availableSlots,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken,
+        CancellationToken stopOrAbortToken,
+        CancellationToken sendToken,
+        CancellationToken abortToken)
     {
-        try
+        await foreach (var delivery in reader.ReadAllAsync(CancellationToken.None))
         {
-            await foreach (var delivery in reader.ReadAllAsync(stoppingToken))
+            try
             {
-                availableSlots.Release();
-                await ProcessSingleDeliveryAsync(delivery, stoppingToken);
+                if (abortToken.IsCancellationRequested)
+                {
+                    continue;
+                }
+
+                if (stoppingToken.IsCancellationRequested)
+                {
+                    await TryReleaseUnstartedLeaseAsync(delivery);
+                    continue;
+                }
+
+                await ProcessSingleDeliveryAsync(
+                    delivery,
+                    stoppingToken,
+                    stopOrAbortToken,
+                    sendToken,
+                    abortToken);
             }
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            // Expected on shutdown.
+            finally
+            {
+                _concurrencyLimiter.UnregisterClaimed(delivery.EndpointId);
+                availableSlots.Release();
+            }
         }
     }
 
     private async Task ProcessSingleDeliveryAsync(
         ClaimedDelivery delivery,
-        CancellationToken stoppingToken)
+        CancellationToken stoppingToken,
+        CancellationToken acquireToken,
+        CancellationToken sendToken,
+        CancellationToken abortToken)
     {
+        IDisposable? concurrencyLease = null;
+        try
+        {
+            concurrencyLease = await _concurrencyLimiter.AcquireSendSlotAsync(
+                delivery.EndpointId,
+                delivery.MaxConcurrency,
+                acquireToken);
+        }
+        catch (OperationCanceledException) when (acquireToken.IsCancellationRequested)
+        {
+            if (!abortToken.IsCancellationRequested)
+            {
+                // Delivery never started an HTTP call; release its lease cleanly for another worker.
+                await TryReleaseUnstartedLeaseAsync(delivery);
+            }
+
+            return;
+        }
+
         var startedAt = _timeProvider.GetUtcNow();
         var startTick = _timeProvider.GetTimestamp();
         DeliveryAttemptResult attemptResult;
@@ -211,26 +326,36 @@ public sealed partial class DeliveryDispatcher
         {
             await using var sendScope = _scopeFactory.CreateAsyncScope();
             var sender = sendScope.ServiceProvider.GetRequiredService<WebhookSender>();
-            attemptResult = await sender.SendAsync(delivery, stoppingToken);
+            attemptResult = await sender.SendAsync(delivery, sendToken);
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (sendToken.IsCancellationRequested)
         {
-            throw;
+            if (!abortToken.IsCancellationRequested)
+            {
+                await TryReleaseTimedOutShutdownAttemptAsync(delivery, startedAt, GetElapsedMilliseconds(startTick));
+            }
+
+            return;
         }
         catch (Exception ex)
         {
             LogDeliveryProcessingFailed(_logger, WorkerId, delivery.DeliveryId, delivery.AttemptCount, ex);
-            var durationMs = (int)Math.Clamp(
-                Math.Round(_timeProvider.GetElapsedTime(startTick).TotalMilliseconds),
-                0,
-                int.MaxValue);
             attemptResult = new DeliveryAttemptResult(
                 DeliveryOutcomeKind.InternalError,
                 startedAt,
-                durationMs,
+                GetElapsedMilliseconds(startTick),
                 null,
                 WebhookSender.TruncateError(ex.Message) ?? "Unexpected error while sending webhook.",
                 null);
+        }
+        finally
+        {
+            concurrencyLease.Dispose();
+        }
+
+        if (abortToken.IsCancellationRequested)
+        {
+            return;
         }
 
         try
@@ -238,16 +363,72 @@ public sealed partial class DeliveryDispatcher
             // Give already-executed HTTP attempts a short grace period to persist during host shutdown.
             using var writeCts = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _timeProvider);
             using var registration = stoppingToken.Register(
-                static state => ((CancellationTokenSource)state!).CancelAfter(ResultWriteGracePeriod),
+                static state =>
+                {
+                    try
+                    {
+                        ((CancellationTokenSource)state!).CancelAfter(ResultWriteGracePeriod);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        // Write already completed.
+                    }
+                },
                 writeCts);
+            using var linkedWriteCts = CancellationTokenSource.CreateLinkedTokenSource(writeCts.Token, abortToken);
 
             await using var writeScope = _scopeFactory.CreateAsyncScope();
             var resultWriter = writeScope.ServiceProvider.GetRequiredService<DeliveryResultWriter>();
-            await resultWriter.WriteResultAsync(delivery, WorkerId, attemptResult, writeCts.Token);
+            await resultWriter.WriteResultAsync(delivery, WorkerId, attemptResult, linkedWriteCts.Token);
+        }
+        catch (OperationCanceledException) when (abortToken.IsCancellationRequested)
+        {
+            // Forced abort simulation.
         }
         catch (Exception ex)
         {
             LogDeliveryResultWriteFailed(_logger, WorkerId, delivery.DeliveryId, delivery.AttemptCount, ex);
+        }
+    }
+
+    private int GetElapsedMilliseconds(long startTick) =>
+        (int)Math.Clamp(Math.Round(_timeProvider.GetElapsedTime(startTick).TotalMilliseconds), 0, int.MaxValue);
+
+    private async Task TryReleaseUnstartedLeaseAsync(ClaimedDelivery delivery)
+    {
+        try
+        {
+            using var releaseCts = new CancellationTokenSource(ResultWriteGracePeriod, _timeProvider);
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var claimer = scope.ServiceProvider.GetRequiredService<DeliveryClaimer>();
+            await claimer.ReleaseUnstartedLeaseAsync(delivery, WorkerId, releaseCts.Token);
+        }
+        catch (Exception ex)
+        {
+            LogLeaseReleaseFailed(_logger, WorkerId, delivery.DeliveryId, delivery.AttemptCount, ex);
+        }
+    }
+
+    private async Task TryReleaseTimedOutShutdownAttemptAsync(
+        ClaimedDelivery delivery,
+        DateTimeOffset startedAt,
+        int durationMs)
+    {
+        try
+        {
+            using var releaseCts = new CancellationTokenSource(ResultWriteGracePeriod, _timeProvider);
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var claimer = scope.ServiceProvider.GetRequiredService<DeliveryClaimer>();
+            await claimer.ReleaseTimedOutShutdownAttemptAsync(
+                delivery,
+                WorkerId,
+                startedAt,
+                durationMs,
+                releaseCts.Token);
+        }
+        catch (Exception ex)
+        {
+            LogLeaseReleaseFailed(_logger, WorkerId, delivery.DeliveryId, delivery.AttemptCount, ex);
         }
     }
 
@@ -256,6 +437,8 @@ public sealed partial class DeliveryDispatcher
         var raw = $"{Environment.MachineName}-{Guid.CreateVersion7(timeProvider.GetUtcNow()):N}";
         return raw.Length <= MaxWorkerIdLength ? raw : raw[..MaxWorkerIdLength];
     }
+
+    private sealed record DrainTimerState(CancellationTokenSource Cts, TimeSpan Timeout);
 
     [LoggerMessage(
         Level = LogLevel.Information,
@@ -291,6 +474,14 @@ public sealed partial class DeliveryDispatcher
         int batchCount);
 
     [LoggerMessage(
+        Level = LogLevel.Debug,
+        Message = "Worker {WorkerId} claimed {ProbeCount} half-open probes")]
+    private static partial void LogProbesClaimed(
+        ILogger logger,
+        string workerId,
+        int probeCount);
+
+    [LoggerMessage(
         Level = LogLevel.Error,
         Message = "Unhandled error processing delivery {DeliveryId} on attempt {AttemptCount} in worker {WorkerId}")]
     private static partial void LogDeliveryProcessingFailed(
@@ -304,6 +495,16 @@ public sealed partial class DeliveryDispatcher
         Level = LogLevel.Error,
         Message = "Failed to persist attempt result for delivery {DeliveryId} on attempt {AttemptCount} in worker {WorkerId}")]
     private static partial void LogDeliveryResultWriteFailed(
+        ILogger logger,
+        string workerId,
+        Guid deliveryId,
+        int attemptCount,
+        Exception exception);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Failed to release lease for delivery {DeliveryId} on attempt {AttemptCount} in worker {WorkerId}")]
+    private static partial void LogLeaseReleaseFailed(
         ILogger logger,
         string workerId,
         Guid deliveryId,

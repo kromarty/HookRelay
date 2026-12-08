@@ -38,6 +38,10 @@ public sealed record DeliveryDetailsResponse(
     Guid? ReplayOf,
     IReadOnlyList<DeliveryAttemptResponse> Attempts);
 
+public sealed record ReplayDeliveryResponse(
+    Guid DeliveryId,
+    Guid ReplayOf);
+
 internal static class DeliveryContractMappings
 {
     public static string FormatStatus(DeliveryStatus status) => status switch

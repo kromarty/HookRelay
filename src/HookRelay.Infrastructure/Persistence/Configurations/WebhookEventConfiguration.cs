@@ -44,6 +44,9 @@ internal sealed class WebhookEventConfiguration : IEntityTypeConfiguration<Webho
         builder.HasIndex(e => new { e.TenantId, e.Id })
             .HasDatabaseName("ix_events_tenant_created")
             .IsDescending(false, true);
+
+        builder.HasIndex(e => new { e.CreatedAt, e.Id })
+            .HasDatabaseName("ix_events_created_at");
     }
 }
 

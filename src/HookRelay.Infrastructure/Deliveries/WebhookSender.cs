@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using HookRelay.Core.Options;
+using HookRelay.Infrastructure.Security;
 using HookRelay.Verification;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -125,13 +126,30 @@ public sealed partial class WebhookSender
                     snippet);
             }
 
+            var retryAfterDelay = ExtractRetryAfterDelay(statusCode, response.Headers.RetryAfter);
+
             return new DeliveryAttemptResult(
                 DeliveryOutcomeKind.HttpError,
                 startedAt,
                 durationMs,
                 statusCode,
                 null,
-                snippet);
+                snippet,
+                retryAfterDelay);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+            FindSsrfBlockedException(ex) is { } ssrfBlockedException)
+        {
+            var durationMs = GetElapsedMilliseconds(startTick);
+            LogDeliveryBlocked(_logger, delivery.DeliveryId, delivery.EndpointId, delivery.AttemptCount, ssrfBlockedException);
+
+            return new DeliveryAttemptResult(
+                DeliveryOutcomeKind.Blocked,
+                startedAt,
+                durationMs,
+                null,
+                TruncateError(ssrfBlockedException.Message),
+                null);
         }
         catch (Exception ex) when (cancellationToken.IsCancellationRequested &&
             (ex is OperationCanceledException || ex.InnerException is OperationCanceledException))
@@ -209,6 +227,41 @@ public sealed partial class WebhookSender
         return sanitized.Length <= MaxErrorLength
             ? sanitized
             : sanitized[..MaxErrorLength];
+    }
+
+    private TimeSpan? ExtractRetryAfterDelay(int statusCode, RetryConditionHeaderValue? retryAfter)
+    {
+        if (statusCode is not (429 or 503) || retryAfter is null)
+        {
+            return null;
+        }
+
+        TimeSpan? delay = null;
+        if (retryAfter.Delta.HasValue)
+        {
+            delay = retryAfter.Delta.Value;
+        }
+        else if (retryAfter.Date.HasValue)
+        {
+            delay = retryAfter.Date.Value - _timeProvider.GetUtcNow();
+        }
+
+        return delay.HasValue && delay.Value > TimeSpan.Zero
+            ? delay.Value
+            : null;
+    }
+
+    private static SsrfBlockedException? FindSsrfBlockedException(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is SsrfBlockedException ssrfException)
+            {
+                return ssrfException;
+            }
+        }
+
+        return null;
     }
 
     private int GetElapsedMilliseconds(long startTick)
@@ -302,6 +355,16 @@ public sealed partial class WebhookSender
         Level = LogLevel.Warning,
         Message = "Delivery {DeliveryId} to endpoint {EndpointId} failed with network error on attempt {AttemptCount}")]
     private static partial void LogDeliveryNetworkError(
+        ILogger logger,
+        Guid deliveryId,
+        Guid endpointId,
+        int attemptCount,
+        Exception exception);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Delivery {DeliveryId} to endpoint {EndpointId} was blocked by SSRF guard on attempt {AttemptCount}")]
+    private static partial void LogDeliveryBlocked(
         ILogger logger,
         Guid deliveryId,
         Guid endpointId,

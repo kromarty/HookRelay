@@ -28,16 +28,18 @@ public static class DependencyInjection
         services.AddSingleton<IHostResolver, DnsHostResolver>();
         services.AddSingleton<EndpointUrlValidator>();
         services.AddSingleton<EndpointSecretProtector>();
+        services.AddSingleton<SsrfConnectGuard>();
         services.AddSingleton<IRandomSource, SystemRandomSource>();
         services.AddSingleton<BackoffCalculator>();
 
         services.AddHttpClient(WebhookSender.HttpClientName, client =>
         {
             client.Timeout = Timeout.InfiniteTimeSpan;
-        }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+        }).ConfigurePrimaryHttpMessageHandler(sp => new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            ConnectCallback = sp.GetRequiredService<SsrfConnectGuard>().ConnectAsync
         });
 
         services.AddScoped<TenantService>();
@@ -45,9 +47,11 @@ public static class DependencyInjection
         services.AddScoped<EndpointService>();
         services.AddScoped<EventService>();
         services.AddScoped<DeliveryQueryService>();
+        services.AddScoped<DeliveryReplayService>();
         services.AddScoped<DeliveryClaimer>();
         services.AddScoped<DeliveryResultWriter>();
         services.AddScoped<WebhookSender>();
+        services.AddScoped<RetentionCleanupService>();
 
         return services;
     }

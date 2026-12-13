@@ -1,7 +1,9 @@
 using System.Data;
+using System.Diagnostics;
 using HookRelay.Core.Delivery;
 using HookRelay.Core.Entities;
 using HookRelay.Core.Options;
+using HookRelay.Infrastructure.Observability;
 using HookRelay.Infrastructure.Persistence;
 using HookRelay.Infrastructure.Security;
 using Microsoft.EntityFrameworkCore;
@@ -14,6 +16,8 @@ namespace HookRelay.Infrastructure.Deliveries;
 
 public sealed partial class DeliveryClaimer
 {
+    public const string SchemaCheckSql = "SELECT 1 FROM deliveries LIMIT 0;";
+
     public const string ClaimSql = """
         WITH worker_load AS (
             SELECT endpoint_id, in_worker
@@ -42,10 +46,10 @@ public sealed partial class DeliveryClaimer
             ORDER BY oldest.min_next_attempt_at
         ),
         due AS (
-            SELECT picked.id
+            SELECT picked.id, picked.previous_status
             FROM due_endpoints de
             CROSS JOIN LATERAL (
-                SELECT d1.id
+                SELECT d1.id, d1.status AS previous_status
                 FROM deliveries d1
                 WHERE d1.endpoint_id = de.id
                   AND (
@@ -65,7 +69,7 @@ public sealed partial class DeliveryClaimer
             attempt_count = d.attempt_count + 1
         FROM due
         WHERE d.id = due.id
-        RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until;
+        RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until, d.next_attempt_at, due.previous_status;
         """;
 
     public const string ProbeClaimSql = """
@@ -90,10 +94,10 @@ public sealed partial class DeliveryClaimer
             FOR UPDATE OF e SKIP LOCKED
         ),
         picked_probes AS (
-            SELECT picked.id, picked.endpoint_id
+            SELECT picked.id, picked.endpoint_id, picked.previous_status
             FROM due_endpoints de
             CROSS JOIN LATERAL (
-                SELECT d1.id, d1.endpoint_id
+                SELECT d1.id, d1.endpoint_id, d1.status AS previous_status
                 FROM deliveries d1
                 WHERE d1.endpoint_id = de.id
                   AND (
@@ -110,7 +114,7 @@ public sealed partial class DeliveryClaimer
             SET probe_locked_until = now() + make_interval(secs => @lease_seconds)
             FROM picked_probes p
             WHERE e.id = p.endpoint_id
-            RETURNING p.id AS delivery_id
+            RETURNING p.id AS delivery_id, p.previous_status
         )
         UPDATE deliveries d
         SET status        = 'in_flight',
@@ -119,7 +123,7 @@ public sealed partial class DeliveryClaimer
             attempt_count = d.attempt_count + 1
         FROM locked_endpoints le
         WHERE d.id = le.delivery_id
-        RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until;
+        RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until, d.next_attempt_at, le.previous_status;
         """;
 
     public const string FailExpiredMaxAttemptSql = """
@@ -179,7 +183,7 @@ public sealed partial class DeliveryClaimer
         await _dbContext.Database.OpenConnectionAsync(cancellationToken);
         var connection = (NpgsqlConnection)_dbContext.Database.GetDbConnection();
 
-        await using var command = new NpgsqlCommand("SELECT 1 FROM deliveries LIMIT 0;", connection);
+        await using var command = new NpgsqlCommand(SchemaCheckSql, connection);
         await command.ExecuteNonQueryAsync(cancellationToken);
         return true;
     }
@@ -199,6 +203,10 @@ public sealed partial class DeliveryClaimer
         ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
         ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
 
+        using var claimActivity = HookRelayTelemetry.ActivitySource.StartActivity("claim", ActivityKind.Internal);
+        claimActivity?.SetTag("hookrelay.claim.kind", "batch");
+        claimActivity?.SetTag("hookrelay.claim.requested", batchSize);
+
         var options = _deliveryOptions.Value;
         var now = _timeProvider.GetUtcNow();
         var rows = await ClaimRowsAsync(
@@ -210,6 +218,13 @@ public sealed partial class DeliveryClaimer
             inFlightByEndpoint,
             cancellationToken);
 
+        claimActivity?.SetTag("hookrelay.claim.claimed", rows.Count);
+        if (rows.Count == 0)
+        {
+            return [];
+        }
+
+        RecordClaimMetrics(rows, now);
         return await HydrateClaimedDeliveriesAsync(rows, isProbe: false, now, cancellationToken);
     }
 
@@ -221,10 +236,21 @@ public sealed partial class DeliveryClaimer
         ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxProbes, 1);
 
+        using var claimActivity = HookRelayTelemetry.ActivitySource.StartActivity("claim", ActivityKind.Internal);
+        claimActivity?.SetTag("hookrelay.claim.kind", "probe");
+        claimActivity?.SetTag("hookrelay.claim.requested", maxProbes);
+
         var options = _deliveryOptions.Value;
         var now = _timeProvider.GetUtcNow();
         var rows = await ClaimProbeRowsAsync(workerId, maxProbes, options.LeaseSeconds, options.MaxAttempts, now, cancellationToken);
 
+        claimActivity?.SetTag("hookrelay.claim.claimed", rows.Count);
+        if (rows.Count == 0)
+        {
+            return [];
+        }
+
+        RecordClaimMetrics(rows, now);
         return await HydrateClaimedDeliveriesAsync(rows, isProbe: true, now, cancellationToken);
     }
 
@@ -248,6 +274,7 @@ public sealed partial class DeliveryClaimer
         var affected = await command.ExecuteNonQueryAsync(cancellationToken);
         if (affected > 0)
         {
+            HookRelayTelemetry.RecordDeliveriesFailed(affected);
             LogExpiredMaxAttemptDeliveriesFailed(_logger, affected, options.MaxAttempts);
         }
 
@@ -351,6 +378,12 @@ public sealed partial class DeliveryClaimer
 
         await _dbContext.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+
+        if (exhausted)
+        {
+            HookRelayTelemetry.RecordDeliveriesFailed(1);
+        }
+
         return true;
     }
 
@@ -437,6 +470,24 @@ public sealed partial class DeliveryClaimer
         return await ReadClaimedRowsAsync(command, cancellationToken);
     }
 
+    private static void RecordClaimMetrics(IReadOnlyList<ClaimedDeliveryRow> rows, DateTimeOffset claimTime)
+    {
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
+        HookRelayTelemetry.RecordClaimBatchSize(rows.Count);
+        foreach (var row in rows)
+        {
+            // Expired in-flight reclaims retain their original next_attempt_at; record lag only for pending rows.
+            if (row.ClaimedFromPending && row.NextAttemptAt.HasValue)
+            {
+                HookRelayTelemetry.RecordDeliveryLag(claimTime - row.NextAttemptAt.Value);
+            }
+        }
+    }
+
     private static async Task<IReadOnlyList<ClaimedDeliveryRow>> ReadClaimedRowsAsync(
         NpgsqlCommand command,
         CancellationToken cancellationToken)
@@ -445,13 +496,26 @@ public sealed partial class DeliveryClaimer
         await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
+            var deliveryId = reader.GetGuid(0);
+            var tenantId = reader.GetGuid(1);
+            var eventId = reader.GetGuid(2);
+            var endpointId = reader.GetGuid(3);
+            var attemptCount = reader.GetInt32(4);
+            var lockedUntil = reader.GetFieldValue<DateTimeOffset>(5);
+            var nextAttemptAt = await reader.IsDBNullAsync(6, cancellationToken)
+                ? (DateTimeOffset?)null
+                : reader.GetFieldValue<DateTimeOffset>(6);
+            var previousStatus = reader.GetString(7);
+
             rows.Add(new ClaimedDeliveryRow(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.GetGuid(2),
-                reader.GetGuid(3),
-                reader.GetInt32(4),
-                reader.GetFieldValue<DateTimeOffset>(5)));
+                deliveryId,
+                tenantId,
+                eventId,
+                endpointId,
+                attemptCount,
+                lockedUntil,
+                nextAttemptAt,
+                string.Equals(previousStatus, "pending", StringComparison.Ordinal)));
         }
 
         return rows;

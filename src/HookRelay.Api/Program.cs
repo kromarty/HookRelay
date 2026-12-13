@@ -1,10 +1,12 @@
 using HookRelay.Api.Auth;
 using HookRelay.Api.Endpoints;
 using HookRelay.Api.Hosting;
+using HookRelay.Api.Observability;
 using HookRelay.Core.Options;
 using HookRelay.Infrastructure;
+using HookRelay.Infrastructure.Observability;
+using HookRelay.Infrastructure.Security;
 using Microsoft.AspNetCore.Authentication;
-using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
@@ -17,7 +19,6 @@ using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using Scalar.AspNetCore;
 using Serilog;
-using Serilog.Formatting.Compact;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -25,7 +26,8 @@ builder.Services.AddSerilog((services, loggerConfiguration) => loggerConfigurati
     .ReadFrom.Configuration(builder.Configuration)
     .ReadFrom.Services(services)
     .Enrich.FromLogContext()
-    .WriteTo.Console(new CompactJsonFormatter()));
+    .Enrich.With<HookRelayLogEnricher>()
+    .WriteTo.Console(new RedactingCompactJsonFormatter()));
 
 builder.Services.AddSingleton(TimeProvider.System);
 
@@ -54,8 +56,12 @@ builder.Services
     .BindConfiguration(CircuitOptions.SectionName)
     .ValidateDataAnnotations();
 
-builder.Services.AddDataProtection()
-    .SetApplicationName("HookRelay");
+builder.Services
+    .AddOptionsWithValidateOnStart<DataProtectionKeysOptions>()
+    .BindConfiguration(DataProtectionKeysOptions.SectionName)
+    .ValidateDataAnnotations();
+
+builder.Services.AddHookRelayDataProtection();
 builder.Services.AddProblemDetails();
 builder.Services.AddHookRelayInfrastructure();
 builder.Services.AddHostedService<DatabaseMigrationHostedService>();
@@ -73,16 +79,15 @@ builder.Services
     .WithTracing(tracing =>
     {
         tracing
-            .AddSource("HookRelay")
+            .AddSource(HookRelayTelemetry.ActivitySourceName)
             .AddAspNetCoreInstrumentation()
             .AddHttpClientInstrumentation();
     })
     .WithMetrics(metrics =>
     {
         metrics
-            .AddMeter("HookRelay")
-            .AddAspNetCoreInstrumentation()
-            .AddHttpClientInstrumentation();
+            .AddMeter(HookRelayTelemetry.MeterName)
+            .AddAspNetCoreInstrumentation();
     });
 
 builder.Services.ConfigureOpenTelemetryTracerProvider((sp, tracing) =>
@@ -116,7 +121,8 @@ builder.Services.ConfigureOpenTelemetryMeterProvider((sp, metrics) =>
 });
 
 builder.Services.AddOpenApi();
-builder.Services.AddHealthChecks();
+builder.Services.AddHealthChecks()
+    .AddCheck<DatabaseHealthCheck>("postgresql", tags: ["ready"]);
 
 var app = builder.Build();
 
@@ -186,7 +192,10 @@ app.MapHealthChecks("/health/live", new HealthCheckOptions
     Predicate = _ => false
 });
 
-app.MapHealthChecks("/health/ready");
+app.MapHealthChecks("/health/ready", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("ready")
+});
 
 app.MapAdminEndpoints();
 app.MapApiKeyEndpoints();

@@ -4,6 +4,7 @@ using HookRelay.Core.Entities;
 using HookRelay.Core.Events;
 using HookRelay.Core.Matching;
 using HookRelay.Core.Options;
+using HookRelay.Infrastructure.Observability;
 using HookRelay.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -105,6 +106,21 @@ public sealed partial class EventService
     {
         ArgumentNullException.ThrowIfNull(input);
 
+        Activity? ingestActivity;
+        if (Activity.Current is null
+            && !string.IsNullOrWhiteSpace(input.Traceparent)
+            && ActivityContext.TryParse(input.Traceparent.Trim(), null, out var parentContext))
+        {
+            ingestActivity = HookRelayTelemetry.ActivitySource.StartActivity("ingest", ActivityKind.Internal, parentContext);
+        }
+        else
+        {
+            ingestActivity = HookRelayTelemetry.ActivitySource.StartActivity("ingest", ActivityKind.Internal);
+        }
+
+        using var activityScope = ingestActivity;
+        ingestActivity?.SetTag("hookrelay.event.type", input.EventType);
+
         var validation = EventValidator.Validate(
             input.EventType,
             input.Payload,
@@ -113,7 +129,11 @@ public sealed partial class EventService
 
         if (!validation.IsValid)
         {
-            return validation.FailureKind == EventValidationFailureKind.PayloadTooLarge
+            var isTooLarge = validation.FailureKind == EventValidationFailureKind.PayloadTooLarge;
+            ingestActivity?.SetTag(
+                "hookrelay.ingest.status",
+                isTooLarge ? "payload_too_large" : "validation_failed");
+            return isTooLarge
                 ? IngestEventOutcome.PayloadTooLarge(validation.Errors)
                 : IngestEventOutcome.ValidationFailed(validation.Errors);
         }
@@ -127,13 +147,17 @@ public sealed partial class EventService
 
             if (existingResult is not null)
             {
+                HookRelayTelemetry.RecordEventIngested(replayed: true);
+                ingestActivity?.SetTag("hookrelay.ingest.status", "replayed");
+                ingestActivity?.SetTag("hookrelay.idempotent.replayed", true);
+                ingestActivity?.SetTag("hookrelay.deliveries.count", existingResult.Deliveries);
                 LogEventReplayed(_logger, existingResult.EventId, tenantId, existingResult.Deliveries);
                 return IngestEventOutcome.Success(existingResult);
             }
         }
 
         var now = _timeProvider.GetUtcNow();
-        var traceparent = NormalizeTraceparent(input.Traceparent);
+        var traceparent = NormalizeTraceparent(ingestActivity?.Id) ?? NormalizeTraceparent(input.Traceparent);
 
         var webhookEvent = new WebhookEvent
         {
@@ -172,6 +196,10 @@ public sealed partial class EventService
 
             if (replayed is not null)
             {
+                HookRelayTelemetry.RecordEventIngested(replayed: true);
+                ingestActivity?.SetTag("hookrelay.ingest.status", "replayed");
+                ingestActivity?.SetTag("hookrelay.idempotent.replayed", true);
+                ingestActivity?.SetTag("hookrelay.deliveries.count", replayed.Deliveries);
                 LogEventReplayed(_logger, replayed.EventId, tenantId, replayed.Deliveries);
                 return IngestEventOutcome.Success(replayed);
             }
@@ -223,6 +251,10 @@ public sealed partial class EventService
 
         await transaction.CommitAsync(cancellationToken);
 
+        HookRelayTelemetry.RecordEventIngested(replayed: false);
+        ingestActivity?.SetTag("hookrelay.ingest.status", "created");
+        ingestActivity?.SetTag("hookrelay.idempotent.replayed", false);
+        ingestActivity?.SetTag("hookrelay.deliveries.count", deliveries.Count);
         LogEventIngested(_logger, webhookEvent.Id, tenantId, webhookEvent.EventType, deliveries.Count);
 
         return IngestEventOutcome.Success(new IngestEventResult(webhookEvent.Id, deliveries.Count, Replayed: false));

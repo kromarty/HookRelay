@@ -114,4 +114,38 @@ public sealed class OptionsStartupTests : IClassFixture<ApiFactory>
 
         Should.Throw<OptionsValidationException>(() => factory.CreateClient());
     }
+
+    [Theory]
+    [InlineData("   ")]
+    [InlineData("bad\0path")]
+    public void CreateClient_InvalidDataProtectionKeysPath_FailsHostStartup(string keysPath)
+    {
+        using var factory = _factory.WithWebHostBuilder(
+            builder => builder.UseSetting("DataProtection:KeysPath", keysPath));
+
+        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("31")]
+    public void CreateClient_InvalidHealthCheckTimeout_FailsHostStartup(string timeoutSeconds)
+    {
+        using var factory = _factory.WithWebHostBuilder(
+            builder => builder.UseSetting("Database:HealthCheckTimeoutSeconds", timeoutSeconds));
+
+        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+    }
+
+    [Fact]
+    public void CreateClient_RequireKeysPathWithoutKeysPath_FailsHostStartup()
+    {
+        using var factory = _factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("DataProtection:RequireKeysPath", "true");
+            builder.UseSetting("DataProtection:KeysPath", string.Empty);
+        });
+
+        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+    }
 }

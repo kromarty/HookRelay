@@ -1,6 +1,7 @@
-# Local development dependencies for HookRelay.
-# Development only: passwords here are not secrets.
-# Stage 5 adds the `full` profile with Api, Worker and SampleReceiver.
+# Local development dependencies and full containerized stack for HookRelay.
+# Development and demo only: loopback-bound ports, dev admin key, SSRF private-network bypass enabled.
+# Default `docker compose up -d` starts PostgreSQL + Grafana LGTM.
+# `docker compose --profile full up -d --build` also starts Api, Worker and SampleReceiver.
 
 name: hookrelay
 
@@ -12,7 +13,7 @@ services:
       POSTGRES_PASSWORD: hookrelay_dev
       POSTGRES_DB: hookrelay
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -26,12 +27,84 @@ services:
   lgtm:
     image: grafana/otel-lgtm:latest
     ports:
-      - "3000:3000"
-      - "4317:4317"
-      - "4318:4318"
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
     volumes:
       - lgtmdata:/data
+      - ./deploy/grafana/provisioning/datasources/hookrelay-datasources.yaml:/otel-lgtm/grafana/conf/provisioning/datasources/grafana-datasources.yaml:ro
+      - ./deploy/grafana/provisioning/dashboards/hookrelay.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/hookrelay.yaml:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards/hookrelay:ro
+
+  api:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: deploy/docker/api.Dockerfile
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      Database__ConnectionString: Host=postgres;Port=5432;Database=hookrelay;Username=hookrelay;Password=hookrelay_dev
+      Database__AutoMigrate: "true"
+      Admin__ApiKey: ${HOOKRELAY_ADMIN_KEY:-hookrelay-dev-admin-key}
+      Delivery__AllowHttp: "true"
+      Delivery__AllowPrivateNetworks: "true"
+      DataProtection__KeysPath: /var/hookrelay/dpkeys
+      DataProtection__RequireKeysPath: "true"
+      OpenTelemetry__ServiceName: HookRelay.Api
+      OpenTelemetry__OtlpEndpoint: http://lgtm:4317
+    volumes:
+      - dpkeys:/var/hookrelay/dpkeys
+
+  worker:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: deploy/docker/worker.Dockerfile
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_started
+      lgtm:
+        condition: service_started
+    environment:
+      Database__ConnectionString: Host=postgres;Port=5432;Database=hookrelay;Username=hookrelay;Password=hookrelay_dev
+      Delivery__AllowHttp: "true"
+      Delivery__AllowPrivateNetworks: "true"
+      DataProtection__KeysPath: /var/hookrelay/dpkeys
+      DataProtection__RequireKeysPath: "true"
+      OpenTelemetry__ServiceName: HookRelay.Worker
+      OpenTelemetry__OtlpEndpoint: http://lgtm:4317
+      Worker__HealthUrl: http://+:8081
+    volumes:
+      - dpkeys:/var/hookrelay/dpkeys
+
+  sample-receiver:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: deploy/docker/sample-receiver.Dockerfile
+    ports:
+      - "127.0.0.1:8082:8080"
+    environment:
+      ASPNETCORE_URLS: http://+:8080
+      SampleReceiver__AllowUnsigned: ${SAMPLE_RECEIVER_ALLOW_UNSIGNED:-true}
+      SampleReceiver__SigningSecret: ${SAMPLE_RECEIVER_SIGNING_SECRET:-}
+      SampleReceiver__FailureRate: ${SAMPLE_RECEIVER_FAILURE_RATE:-0.0}
+      SampleReceiver__TimeoutRate: ${SAMPLE_RECEIVER_TIMEOUT_RATE:-0.0}
+      SampleReceiver__TimeoutDelayMilliseconds: ${SAMPLE_RECEIVER_TIMEOUT_DELAY_MS:-15000}
+      SampleReceiver__FixedDelayMilliseconds: ${SAMPLE_RECEIVER_FIXED_DELAY_MS:-0}
 
 volumes:
   pgdata:
   lgtmdata:
+  dpkeys:

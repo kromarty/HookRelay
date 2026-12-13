@@ -1,6 +1,7 @@
 using System.Threading.Channels;
 using HookRelay.Core.Options;
 using HookRelay.Infrastructure.Deliveries;
+using HookRelay.Infrastructure.Observability;
 using Microsoft.Extensions.Options;
 
 namespace HookRelay.Worker;
@@ -347,6 +348,10 @@ public sealed partial class DeliveryDispatcher
                 null,
                 WebhookSender.TruncateError(ex.Message) ?? "Unexpected error while sending webhook.",
                 null);
+            HookRelayTelemetry.RecordDeliveryAttempt(
+                attemptResult.Outcome,
+                attemptResult.StatusCode,
+                attemptResult.DurationMs);
         }
         finally
         {
@@ -419,12 +424,20 @@ public sealed partial class DeliveryDispatcher
             using var releaseCts = new CancellationTokenSource(ResultWriteGracePeriod, _timeProvider);
             await using var scope = _scopeFactory.CreateAsyncScope();
             var claimer = scope.ServiceProvider.GetRequiredService<DeliveryClaimer>();
-            await claimer.ReleaseTimedOutShutdownAttemptAsync(
+            var released = await claimer.ReleaseTimedOutShutdownAttemptAsync(
                 delivery,
                 WorkerId,
                 startedAt,
                 durationMs,
                 releaseCts.Token);
+
+            if (released)
+            {
+                HookRelayTelemetry.RecordDeliveryAttempt(
+                    DeliveryOutcomeKind.Timeout,
+                    null,
+                    durationMs);
+            }
         }
         catch (Exception ex)
         {

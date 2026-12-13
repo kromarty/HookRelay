@@ -149,7 +149,12 @@ public sealed class WorkerStartupTests
     [InlineData("Retention:Days", "0")]
     [InlineData("Worker:ProbePollIntervalMilliseconds", "10")]
     [InlineData("Worker:ShutdownDrainTimeoutSeconds", "0")]
-    public async Task StartAsync_InvalidStageFourOptions_ThrowsOptionsValidationException(string key, string value)
+    [InlineData("Worker:QueueMetricsIntervalSeconds", "0")]
+    [InlineData("Worker:HealthUrl", "ftp://localhost:8081")]
+    [InlineData("DataProtection:KeysPath", "   ")]
+    [InlineData("DataProtection:RequireKeysPath", "true")]
+    [InlineData("Database:HealthCheckTimeoutSeconds", "0")]
+    public async Task StartAsync_InvalidStageFourAndFiveOptions_ThrowsOptionsValidationException(string key, string value)
     {
         var builder = WorkerHost.CreateBuilder();
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>

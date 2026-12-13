@@ -1,7 +1,7 @@
-using System.Diagnostics.Metrics;
 using HookRelay.Core.Delivery;
 using HookRelay.Core.Entities;
 using HookRelay.Core.Options;
+using HookRelay.Infrastructure.Observability;
 using HookRelay.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -17,12 +17,6 @@ public enum DeliveryWriteStatus
 
 public sealed partial class DeliveryResultWriter
 {
-    private static readonly Meter _meter = new("HookRelay");
-    private static readonly Counter<long> _circuitOpenedCounter = _meter.CreateCounter<long>(
-        "hookrelay.endpoints.circuit_opened",
-        unit: "{endpoints}",
-        description: "Number of times an endpoint transitioned to or re-opened circuit_open.");
-
     private readonly HookRelayDbContext _dbContext;
     private readonly BackoffCalculator _backoffCalculator;
     private readonly IOptions<DeliveryOptions> _deliveryOptions;
@@ -135,6 +129,7 @@ public sealed partial class DeliveryResultWriter
         if (endpointSnapshot is null)
         {
             await transaction.RollbackAsync(cancellationToken);
+            HookRelayTelemetry.RecordLeaseLost();
             LogLeaseLost(_logger, delivery.DeliveryId, workerId, delivery.AttemptCount);
             return DeliveryWriteStatus.LeaseLost;
         }
@@ -177,6 +172,7 @@ public sealed partial class DeliveryResultWriter
             if (updatedEndpoints == 0)
             {
                 await transaction.RollbackAsync(cancellationToken);
+                HookRelayTelemetry.RecordLeaseLost();
                 LogLeaseLost(_logger, delivery.DeliveryId, workerId, delivery.AttemptCount);
                 return DeliveryWriteStatus.LeaseLost;
             }
@@ -202,6 +198,7 @@ public sealed partial class DeliveryResultWriter
         if (updatedRows == 0)
         {
             await transaction.RollbackAsync(cancellationToken);
+            HookRelayTelemetry.RecordLeaseLost();
             LogLeaseLost(_logger, delivery.DeliveryId, workerId, delivery.AttemptCount);
             return DeliveryWriteStatus.LeaseLost;
         }
@@ -225,7 +222,7 @@ public sealed partial class DeliveryResultWriter
 
         if (transition.CircuitOpened)
         {
-            _circuitOpenedCounter.Add(1);
+            HookRelayTelemetry.RecordCircuitOpened();
             LogCircuitOpened(
                 _logger,
                 delivery.EndpointId,
@@ -243,6 +240,7 @@ public sealed partial class DeliveryResultWriter
 
         if (nextStatus == DeliveryStatus.Failed)
         {
+            HookRelayTelemetry.RecordDeliveriesFailed(1);
             LogDeliveryMovedToDeadLetter(_logger, delivery.DeliveryId, delivery.EndpointId, delivery.AttemptCount);
         }
 

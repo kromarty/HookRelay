@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 
@@ -12,13 +14,24 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 {
     public const string DefaultAdminKey = "test-admin-key-for-integration-tests";
 
+    private readonly int _unreachablePort = AllocateUnusedLoopbackPort();
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(builder);
 
         builder.UseSetting("OpenTelemetry:EnableOtlpExporter", "false");
-        builder.UseSetting("Database:ConnectionString", "Host=localhost;Port=5432;Database=hookrelay_stub;Username=hookrelay;Password=hookrelay");
+        builder.UseSetting(
+            "Database:ConnectionString",
+            $"Host=127.0.0.1;Port={_unreachablePort};Database=hookrelay_stub;Username=hookrelay;Password=hookrelay;Timeout=1;Command Timeout=1");
         builder.UseSetting("Database:AutoMigrate", "false");
         builder.UseSetting("Admin:ApiKey", DefaultAdminKey);
+    }
+
+    private static int AllocateUnusedLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 }

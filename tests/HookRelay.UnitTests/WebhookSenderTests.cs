@@ -533,4 +533,79 @@ public sealed class WebhookSenderTests
         result.StatusCode.ShouldBe(429);
         result.RetryAfterDelay.ShouldBe(TimeSpan.FromSeconds(75));
     }
+
+    [Fact]
+    public async Task SendAsync_HttpError_SetsErrorStatusOnDeliverActivity()
+    {
+        System.Diagnostics.Activity? recorded = null;
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            ShouldListenTo = s => s.Name == "HookRelay",
+            Sample = (ref _) => System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = a =>
+            {
+                if (a.OperationName == "deliver")
+                {
+                    recorded = a;
+                }
+            }
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+
+        var handler = new RecordingHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)));
+
+        var sender = new WebhookSender(
+            new StubHttpClientFactory(handler),
+            Options.Create(new DeliveryOptions()),
+            new FakeTimeProvider(),
+            NullLogger<WebhookSender>.Instance);
+
+        var result = await sender.SendAsync(CreateClaimedDelivery());
+
+        result.Outcome.ShouldBe(DeliveryOutcomeKind.HttpError);
+        recorded.ShouldNotBeNull();
+        recorded.Status.ShouldBe(System.Diagnostics.ActivityStatusCode.Error);
+        recorded.GetTagItem("hookrelay.delivery.outcome").ShouldBe("http_error");
+    }
+
+    [Fact]
+    public async Task SendAsync_CancelledByCaller_SetsCancelledOutcomeAndErrorStatusOnDeliverActivity()
+    {
+        System.Diagnostics.Activity? recorded = null;
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            ShouldListenTo = s => s.Name == "HookRelay",
+            Sample = (ref _) => System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = a =>
+            {
+                if (a.OperationName == "deliver")
+                {
+                    recorded = a;
+                }
+            }
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+
+        using var cts = new CancellationTokenSource();
+        var handler = new RecordingHandler(async (_, ct) =>
+        {
+            await cts.CancelAsync();
+            ct.ThrowIfCancellationRequested();
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+
+        var sender = new WebhookSender(
+            new StubHttpClientFactory(handler),
+            Options.Create(new DeliveryOptions()),
+            new FakeTimeProvider(),
+            NullLogger<WebhookSender>.Instance);
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            sender.SendAsync(CreateClaimedDelivery(), cts.Token));
+
+        recorded.ShouldNotBeNull();
+        recorded.Status.ShouldBe(System.Diagnostics.ActivityStatusCode.Error);
+        recorded.GetTagItem("hookrelay.delivery.outcome").ShouldBe("cancelled");
+    }
 }

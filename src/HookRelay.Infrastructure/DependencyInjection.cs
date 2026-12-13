@@ -2,6 +2,7 @@ using HookRelay.Core.Delivery;
 using HookRelay.Core.Options;
 using HookRelay.Core.Security;
 using HookRelay.Infrastructure.Deliveries;
+using HookRelay.Infrastructure.Observability;
 using HookRelay.Infrastructure.Persistence;
 using HookRelay.Infrastructure.Security;
 using HookRelay.Infrastructure.Services;
@@ -31,6 +32,8 @@ public static class DependencyInjection
         services.AddSingleton<SsrfConnectGuard>();
         services.AddSingleton<IRandomSource, SystemRandomSource>();
         services.AddSingleton<BackoffCalculator>();
+        services.AddSingleton<DatabaseConnectivityProbe>();
+        services.AddSingleton<QueueMetricsSnapshot>();
 
         services.AddHttpClient(WebhookSender.HttpClientName, client =>
         {

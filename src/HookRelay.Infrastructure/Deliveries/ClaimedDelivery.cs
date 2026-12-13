@@ -8,7 +8,9 @@ public sealed record ClaimedDeliveryRow(
     Guid EventId,
     Guid EndpointId,
     int AttemptCount,
-    DateTimeOffset LockedUntil);
+    DateTimeOffset LockedUntil,
+    DateTimeOffset? NextAttemptAt,
+    bool ClaimedFromPending);
 
 public sealed record ClaimedDelivery(
     Guid DeliveryId,

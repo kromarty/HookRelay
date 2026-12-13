@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using HookRelay.Core.Options;
+using HookRelay.Infrastructure.Observability;
 using HookRelay.Infrastructure.Security;
 using HookRelay.Verification;
 using Microsoft.Extensions.Logging;
@@ -18,7 +19,6 @@ public sealed partial class WebhookSender
     public const int MaxResponseReadBytes = 65_536;
     public const int MaxResponseSnippetBytes = 1024;
     private const int MaxErrorLength = 500;
-    private static readonly ActivitySource _activitySource = new("HookRelay");
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IOptions<DeliveryOptions> _deliveryOptions;
@@ -49,15 +49,36 @@ public sealed partial class WebhookSender
         ArgumentNullException.ThrowIfNull(delivery);
 
         var startedAt = _timeProvider.GetUtcNow();
+
+        Activity? deliveryActivity;
+        if (!string.IsNullOrWhiteSpace(delivery.Traceparent) &&
+            ActivityContext.TryParse(delivery.Traceparent, null, out var parentContext))
+        {
+            deliveryActivity = HookRelayTelemetry.ActivitySource.StartActivity(
+                "deliver",
+                ActivityKind.Internal,
+                parentContext,
+                links: [new ActivityLink(parentContext)]);
+        }
+        else
+        {
+            deliveryActivity = HookRelayTelemetry.ActivitySource.StartActivity("deliver", ActivityKind.Internal);
+        }
+
+        using var activityScope = deliveryActivity;
+        deliveryActivity?.SetTag("hookrelay.delivery.attempt", delivery.AttemptCount);
+
         if (delivery.PreparationError is not null || delivery.SigningSecrets.Count == 0)
         {
-            return new DeliveryAttemptResult(
-                DeliveryOutcomeKind.InternalError,
-                startedAt,
-                0,
-                null,
-                TruncateError(delivery.PreparationError ?? "No signing secrets available for endpoint."),
-                null);
+            return RecordAttemptTelemetry(
+                deliveryActivity,
+                new DeliveryAttemptResult(
+                    DeliveryOutcomeKind.InternalError,
+                    startedAt,
+                    0,
+                    null,
+                    TruncateError(delivery.PreparationError ?? "No signing secrets available for endpoint."),
+                    null));
         }
 
         var options = _deliveryOptions.Value;
@@ -80,15 +101,6 @@ public sealed partial class WebhookSender
             HookRelayHeaders.Attempt,
             delivery.AttemptCount.ToString(CultureInfo.InvariantCulture));
         request.Headers.TryAddWithoutValidation(HookRelayHeaders.Signature, signature);
-
-        Activity? deliveryActivity = null;
-        if (!string.IsNullOrWhiteSpace(delivery.Traceparent) &&
-            ActivityContext.TryParse(delivery.Traceparent, null, out var parentContext))
-        {
-            deliveryActivity = _activitySource.StartActivity("deliver", ActivityKind.Internal, parentContext);
-        }
-
-        using var activityScope = deliveryActivity;
 
         if (deliveryActivity is null && !string.IsNullOrWhiteSpace(delivery.Traceparent))
         {
@@ -117,25 +129,29 @@ public sealed partial class WebhookSender
 
             if (response.IsSuccessStatusCode)
             {
-                return new DeliveryAttemptResult(
-                    DeliveryOutcomeKind.Success,
-                    startedAt,
-                    durationMs,
-                    statusCode,
-                    null,
-                    snippet);
+                return RecordAttemptTelemetry(
+                    deliveryActivity,
+                    new DeliveryAttemptResult(
+                        DeliveryOutcomeKind.Success,
+                        startedAt,
+                        durationMs,
+                        statusCode,
+                        null,
+                        snippet));
             }
 
             var retryAfterDelay = ExtractRetryAfterDelay(statusCode, response.Headers.RetryAfter);
 
-            return new DeliveryAttemptResult(
-                DeliveryOutcomeKind.HttpError,
-                startedAt,
-                durationMs,
-                statusCode,
-                null,
-                snippet,
-                retryAfterDelay);
+            return RecordAttemptTelemetry(
+                deliveryActivity,
+                new DeliveryAttemptResult(
+                    DeliveryOutcomeKind.HttpError,
+                    startedAt,
+                    durationMs,
+                    statusCode,
+                    null,
+                    snippet,
+                    retryAfterDelay));
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
             FindSsrfBlockedException(ex) is { } ssrfBlockedException)
@@ -143,17 +159,22 @@ public sealed partial class WebhookSender
             var durationMs = GetElapsedMilliseconds(startTick);
             LogDeliveryBlocked(_logger, delivery.DeliveryId, delivery.EndpointId, delivery.AttemptCount, ssrfBlockedException);
 
-            return new DeliveryAttemptResult(
-                DeliveryOutcomeKind.Blocked,
-                startedAt,
-                durationMs,
-                null,
-                TruncateError(ssrfBlockedException.Message),
-                null);
+            return RecordAttemptTelemetry(
+                deliveryActivity,
+                new DeliveryAttemptResult(
+                    DeliveryOutcomeKind.Blocked,
+                    startedAt,
+                    durationMs,
+                    null,
+                    TruncateError(ssrfBlockedException.Message),
+                    null));
         }
         catch (Exception ex) when (cancellationToken.IsCancellationRequested &&
             (ex is OperationCanceledException || ex.InnerException is OperationCanceledException))
         {
+            deliveryActivity?.SetTag("hookrelay.delivery.outcome", "cancelled");
+            deliveryActivity?.SetStatus(ActivityStatusCode.Error, "Delivery send was cancelled.");
+
             if (ex is OperationCanceledException)
             {
                 throw;
@@ -166,26 +187,30 @@ public sealed partial class WebhookSender
             var durationMs = GetElapsedMilliseconds(startTick);
             LogDeliveryTimedOut(_logger, delivery.DeliveryId, delivery.EndpointId, delivery.AttemptCount, durationMs);
 
-            return new DeliveryAttemptResult(
-                DeliveryOutcomeKind.Timeout,
-                startedAt,
-                durationMs,
-                null,
-                "Request timed out.",
-                null);
+            return RecordAttemptTelemetry(
+                deliveryActivity,
+                new DeliveryAttemptResult(
+                    DeliveryOutcomeKind.Timeout,
+                    startedAt,
+                    durationMs,
+                    null,
+                    "Request timed out.",
+                    null));
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException && !cancellationToken.IsCancellationRequested)
         {
             var durationMs = GetElapsedMilliseconds(startTick);
             LogDeliveryNetworkError(_logger, delivery.DeliveryId, delivery.EndpointId, delivery.AttemptCount, ex);
 
-            return new DeliveryAttemptResult(
-                DeliveryOutcomeKind.Network,
-                startedAt,
-                durationMs,
-                null,
-                TruncateError(ex.Message),
-                null);
+            return RecordAttemptTelemetry(
+                deliveryActivity,
+                new DeliveryAttemptResult(
+                    DeliveryOutcomeKind.Network,
+                    startedAt,
+                    durationMs,
+                    null,
+                    TruncateError(ex.Message),
+                    null));
         }
     }
 
@@ -227,6 +252,29 @@ public sealed partial class WebhookSender
         return sanitized.Length <= MaxErrorLength
             ? sanitized
             : sanitized[..MaxErrorLength];
+    }
+
+    private static DeliveryAttemptResult RecordAttemptTelemetry(Activity? activity, DeliveryAttemptResult result)
+    {
+        HookRelayTelemetry.RecordDeliveryAttempt(result.Outcome, result.StatusCode, result.DurationMs);
+        if (activity is not null)
+        {
+            var outcomeText = HookRelayTelemetry.FormatOutcome(result.Outcome);
+            activity.SetTag("hookrelay.delivery.outcome", outcomeText);
+            if (result.StatusCode.HasValue)
+            {
+                activity.SetTag("http.response.status_code", result.StatusCode.Value);
+            }
+
+            if (result.Outcome != DeliveryOutcomeKind.Success)
+            {
+                var description = result.Error
+                    ?? (result.StatusCode.HasValue ? $"HTTP {result.StatusCode.Value}" : outcomeText);
+                activity.SetStatus(ActivityStatusCode.Error, description);
+            }
+        }
+
+        return result;
     }
 
     private TimeSpan? ExtractRetryAfterDelay(int statusCode, RetryConditionHeaderValue? retryAfter)

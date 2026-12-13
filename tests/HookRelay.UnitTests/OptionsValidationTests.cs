@@ -444,5 +444,163 @@ public sealed class OptionsValidationTests
         isValid.ShouldBeFalse();
         results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.ShutdownDrainTimeoutSeconds)));
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3601)]
+    public void WorkerOptions_QueueMetricsIntervalOutOfRange_FailsValidation(int intervalSeconds)
+    {
+        var options = new WorkerOptions
+        {
+            QueueMetricsIntervalSeconds = intervalSeconds
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.QueueMetricsIntervalSeconds)));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("http://+:8081")]
+    [InlineData("https://*:8443")]
+    [InlineData("http://127.0.0.1:0")]
+    public void WorkerOptions_ValidHealthUrl_PassesValidation(string? healthUrl)
+    {
+        var options = new WorkerOptions
+        {
+            HealthUrl = healthUrl
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeTrue();
+        results.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("   ")]
+    [InlineData("not-a-url")]
+    [InlineData("ftp://localhost:8081")]
+    [InlineData("http://+:8081/health")]
+    [InlineData("http://user:pass@localhost:8081")]
+    public void WorkerOptions_InvalidHealthUrl_FailsValidation(string healthUrl)
+    {
+        var options = new WorkerOptions
+        {
+            HealthUrl = healthUrl
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(WorkerOptions.HealthUrl)));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("/var/hookrelay/dpkeys")]
+    [InlineData("C:\\hookrelay\\dpkeys")]
+    public void DataProtectionKeysOptions_ValidPaths_PassValidation(string? keysPath)
+    {
+        var options = new DataProtectionKeysOptions
+        {
+            KeysPath = keysPath
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeTrue();
+        results.ShouldBeEmpty();
+    }
+
+    [Theory]
+    [InlineData("   ")]
+    [InlineData("bad\0path")]
+    public void DataProtectionKeysOptions_InvalidPaths_FailValidation(string keysPath)
+    {
+        var options = new DataProtectionKeysOptions
+        {
+            KeysPath = keysPath
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeFalse();
+        results.ShouldContain(r => r.MemberNames.Contains(nameof(DataProtectionKeysOptions.KeysPath)));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("/var/hookrelay/dpkeys", true)]
+    public void DataProtectionKeysOptions_RequireKeysPath_ValidatesPresence(string? keysPath, bool expectedValid)
+    {
+        var options = new DataProtectionKeysOptions
+        {
+            KeysPath = keysPath,
+            RequireKeysPath = true
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBe(expectedValid);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(30, true)]
+    [InlineData(31, false)]
+    public void DatabaseOptions_HealthCheckTimeoutSecondsBounds_ValidatedCorrectly(int timeoutSeconds, bool expectedValid)
+    {
+        var options = new DatabaseOptions
+        {
+            ConnectionString = "Host=localhost;Database=hookrelay",
+            HealthCheckTimeoutSeconds = timeoutSeconds
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBe(expectedValid);
+    }
 }
 

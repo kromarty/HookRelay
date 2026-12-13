@@ -3,11 +3,11 @@ using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using HookRelay.Core.Security;
+using HookRelay.Infrastructure.Observability;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
-using Microsoft.Extensions.Logging;
 using Npgsql;
 using Serilog;
 using Serilog.Core;
@@ -48,6 +48,7 @@ public sealed class DatabaseApiFactory : WebApplicationFactory<Program>
             services.AddSerilog((sp, loggerConfiguration) => loggerConfiguration
                 .MinimumLevel.Debug()
                 .Enrich.FromLogContext()
+                .Enrich.With<HookRelayLogEnricher>()
                 .WriteTo.Sink(LogSink));
         });
     }
@@ -88,6 +89,7 @@ public sealed class DeterministicTestHostResolver : IHostResolver
 public sealed class TestLogSink : ILogEventSink
 {
     private readonly ConcurrentQueue<(LogEventLevel Level, string Message)> _entries = new();
+    private readonly RedactingCompactJsonFormatter _jsonFormatter = new();
 
     public IReadOnlyCollection<string> Entries => _entries.Select(e => e.Message).ToArray();
 
@@ -104,12 +106,15 @@ public sealed class TestLogSink : ILogEventSink
     {
         ArgumentNullException.ThrowIfNull(logEvent);
 
-        using var writer = new StringWriter();
+        using var writer = new StringWriter(CultureInfo.InvariantCulture);
         logEvent.RenderMessage(writer, CultureInfo.InvariantCulture);
         var propertiesText = string.Join(
             " ",
             logEvent.Properties.Select(kvp => $"{kvp.Key}={kvp.Value}"));
 
-        _entries.Enqueue((logEvent.Level, $"{writer} | {propertiesText}"));
+        using var jsonWriter = new StringWriter(CultureInfo.InvariantCulture);
+        _jsonFormatter.Format(logEvent, jsonWriter);
+
+        _entries.Enqueue((logEvent.Level, $"{writer} | {propertiesText} | {jsonWriter}"));
     }
 }

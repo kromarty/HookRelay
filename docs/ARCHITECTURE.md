@@ -218,16 +218,19 @@ Meter `HookRelay`, ActivitySource `HookRelay`. Метки с высокой ка
 | Метрика | Тип | Метки |
 |---|---|---|
 | `hookrelay.events.ingested` | counter | `result` = `created`/`replayed` |
-| `hookrelay.deliveries.attempts` | counter | `outcome` = `success`/`http_error`/`timeout`/`network`/`blocked`, `status_class` |
+| `hookrelay.deliveries.attempts` | counter | `outcome` = `success`/`http_error`/`timeout`/`network`/`blocked`/`internal_error`, `status_class` |
 | `hookrelay.delivery.attempt.duration` | histogram (с) | `outcome` |
-| `hookrelay.delivery.lag` | histogram (с) | — (от `next_attempt_at` до claim) |
+| `hookrelay.delivery.lag` | histogram (с) | — (от `next_attempt_at` до claim, только для доставок, захваченных из `pending`) |
 | `hookrelay.deliveries.pending` | observable gauge | опрос БД раз в 10 с |
-| `hookrelay.deliveries.failed` | counter | — (dead-letter) |
+| `hookrelay.endpoints.by_status` | observable gauge | `status` = `active`/`circuit_open`/`disabled`, опрос БД раз в 10 с |
+| `hookrelay.deliveries.failed` | counter | — (dead-letter: исчерпаны попытки; без массового закрытия при удалении endpoint) |
 | `hookrelay.endpoints.circuit_opened` | counter | — |
 | `hookrelay.claim.batch_size` | histogram | — |
 | `hookrelay.lease.lost` | counter | — |
 
-Трейсы: спаны `ingest`, `claim`, `deliver`. `traceparent` запроса приёма сохраняется в `events.traceparent` и используется как link для спана доставки. Логи — Serilog (compact JSON в консоль), с `TraceId` и `SpanId`.
+Агрегатные метрики (`hookrelay.deliveries.pending`, `hookrelay.endpoints.by_status`) считаются глобально по всем tenant'ам и не раскрывают данные отдельных tenant'ов. Каждый экземпляр Worker опрашивает БД с периодом `Worker:QueueMetricsIntervalSeconds` (по умолчанию 10 с) и перестаёт публиковать gauge-снимок, если его возраст превышает 3 интервала опроса; на дашборде Grafana значения между репликами агрегируются через `max` / `max by (status)`.
+
+Трейсы: спаны `ingest` (включая отклонённую валидацию), `claim` (непустые пачки) и `deliver`. В `events.traceparent` сохраняется контекст спана `ingest` (наследующий входящий `TraceId` клиента, если заголовок `traceparent` передан и валиден), а спан `deliver` продолжает его как родителя и дополнительно добавляет `ActivityLink` на сохранённый `events.traceparent` — это сохраняет сквозной `TraceId` для получателей (FR-D12) при осознанном компромиссе, что поздние ретраи остаются в исходном trace. Логи — Serilog (compact JSON в консоль), с `TraceId`, `SpanId` и редактированием секретов (включая сообщения исключений `@x`).
 
 Дашборд Grafana: глубина очереди, задержка доставки (p50/p95/p99), доля успешных попыток, ошибки по типам, число открытых circuit'ов, dead-letter. Хранится в `deploy/grafana/` и подключается provisioning'ом.
 
@@ -244,3 +247,4 @@ Meter `HookRelay`, ActivitySource `HookRelay`. Метки с высокой ка
 3. Lease не продлевается: попытка не должна длиться дольше `LeaseSeconds` (гарантируется таймаутом).
 4. PostgreSQL как очередь рассчитан на сотни и тысячи доставок в секунду, не на десятки тысяч. При росте — вынос очереди в Kafka или RabbitMQ и партиционирование `deliveries` (раздел «что дальше» в README).
 5. Таблица `deliveries` растёт: retention чистит её батчами; партиционирование по времени — вариант развития.
+6. В Docker-конфигурации для разработки и демо ключи Data Protection хранятся на общем томе `dpkeys` без дополнительного шифрования ключами KMS/сертификатом (`ProtectKeysWith*`); для продакшена требуется настроить защиту ключей в покое (например, через сертификат или KMS/Key Vault).

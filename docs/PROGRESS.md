@@ -4,9 +4,9 @@
 
 ## Текущее состояние
 
-- Текущий этап: **4. Надёжность и защита — доработан после ревью (ожидает приёмки владельца)**
-- Последнее обновление: 2026-12-08
-- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release --no-build` — 255 unit + 176 integration пройдены (431/431; 3 последовательных прогона зелёные)
+- Текущий этап: **5. Наблюдаемость и эксплуатация — завершён**; следующий: **6. Производительность и документация**
+- Последнее обновление: 2026-12-14
+- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release` — 306 unit + 198 integration пройдены (504/504, 0 пропущено); `dotnet list package --vulnerable --include-transitive` — 0/8 проектов с уязвимостями
 
 ## Статус этапов
 
@@ -16,12 +16,70 @@
 | 1. Домен, tenant'ы, endpoint'ы | завершён | 2026-12-06 | Схема БД + миграция `Initial`, `X-Admin-Key`, API-ключи, CRUD endpoint'ов + Data Protection, SSRF, ревью + фиксы, тесты (199/199) |
 | 2. Приём событий | завершён | 2026-12-06 | `POST /v1/events` (идемпотентность `23505`, fan-out + `FOR SHARE`, `413`), `GET /v1/events` и `GET /v1/events/{id}`, `traceparent`, ревью + фиксы, тесты (244/244) |
 | 3. Диспетчер (MVP) | завершён | 2026-12-07 | MVP диспетчера, `Verification`, `BackoffCalculator`, claim + `EXPLAIN`, `WebhookSender`, `DeliveryResultWriter`, `GET /v1/deliveries*`, `SampleReceiver`, ревью + фиксы, тесты (351/351) |
-| 4. Надёжность и защита | на проверке | | `ADR-0004`, circuit breaker + half-open probe, `410`/`Retry-After`/авто-`disabled`, SSRF `ConnectCallback`, `maxConcurrency` + graceful shutdown, восстановление, replay + ротация + ping, retention, ревью + фиксы, тесты (431/431) |
-| 5. Наблюдаемость и эксплуатация | не начат | | |
+| 4. Надёжность и защита | завершён | 2026-12-08 | `ADR-0004`, circuit breaker + half-open probe, `410`/`Retry-After`/авто-`disabled`, SSRF `ConnectCallback`, `maxConcurrency` + graceful shutdown, восстановление, replay + ротация + ping, retention, ревью + фиксы, тесты (431/431), коммит `70d45e4` |
+| 5. Наблюдаемость и эксплуатация | завершён | 2026-12-14 | Метрики/трейсы OTel (`ADR-0005`), Serilog + редакция (вкл. `@x` и незакрытые кавычки), `/health/ready`, Dockerfiles + `profile: full`, Grafana (provisioning + `max`), `demo.ps1`/`smoke.ps1`, 3 раунда ревью + фиксы, тесты (504/504) |
 | 6. Производительность и документация | не начат | | |
 | 7. Расширения | не начат | | |
 
 ## Журнал сеансов (новые записи сверху)
+
+### 2026-12-14 — Приёмка и завершение этапа 5
+- Сделано:
+  - подтверждены все 3 критерия приёмки этапа 5 из `docs/STAGES.md`: стек `docker compose --profile full up -d --build` поднялся и прошёл `.\deploy\smoke.ps1` (все `/health/live`, `/health/ready`, `/health`, Grafana `/api/health`, доставка `succeeded`, дашборд `HookRelay Overview`, Prometheus datasource и 4 OTLP-запроса);
+  - подтверждён режим хаоса (`SAMPLE_RECEIVER_FAILURE_RATE=1.0` + `.\deploy\demo.ps1 -EventCount 12`): endpoint перешёл в `circuit_open` (`consecutiveFailures=12`), в Grafana/Prometheus зафиксированы `hookrelay_endpoints_circuit_opened_total = 1` и `hookrelay_endpoints_by_status{status="circuit_open"} = 1` (`active=8`, `disabled=0`);
+  - подтверждено отсутствие секретов в логах контейнеров `api` и `worker` (до и после хаоса), а также в `git diff` и новых файлах;
+  - проверен `git diff -- tests/`: 0 пропущенных (`Skip`), 0 отключённых и 0 ослабленных тестов (разделение `HealthEndpointTests` на `ApiFactory` и `DatabaseApiFactory` согласовано с владельцем).
+- Решения: зафиксирован [ADR-0005](adr/0005-worker-health-endpoint.md); все принятые решения этапа 5 отражены в разделе «Решения и отклонения от документов».
+- Пакеты: новых пакетов в решение не добавлялось; в `HookRelay.Infrastructure` подключены уже имевшиеся `Microsoft.AspNetCore.DataProtection` (`10.0.15`, MIT) и `Serilog.Formatting.Compact` (`3.1.0`, Apache-2.0), в `HookRelay.Worker` добавлен `<FrameworkReference Include="Microsoft.AspNetCore.App" />`, из `Directory.Packages.props` удалены 3 неиспользуемых записи (`Microsoft.AspNetCore.DataProtection.Abstractions`, `Microsoft.Extensions.Hosting`, `Microsoft.Extensions.Options.DataAnnotations`); `dotnet list package --vulnerable --include-transitive` уязвимостей не выявил (0/8 проектов).
+- Проблемы и техдолг: известная редкая гонка таймингов в тесте этапа 4 `ReliabilityTests.GracefulShutdown_DrainsInFlightAndReleasesUnstartedAndTimedOutLeases` (в финальном полном прогоне тест прошёл с первого раза); в рабочем дереве остаётся неотслеживаемый файл `Review.md` (не включать в коммит).
+- Открытые вопросы: —
+- Следующий шаг: ручная проверка владельцем (читаемость дашборда Grafana за 10 с, Dockerfile'ы, отсутствие секретов в образах), удаление/исключение `Review.md`, локальный коммит этапа 5 и переход к этапу 6 («Производительность и документация»).
+- Как проверить: `dotnet build -c Release`, `dotnet test -c Release`, `dotnet list package --vulnerable --include-transitive`, `docker compose --profile full up -d --build` + `.\deploy\smoke.ps1`.
+
+### 2026-12-13 — Доработка этапа 5 по итогам ревью (`Review.md`, 3-й раунд)
+- Сделано:
+  - `SensitiveDataRedactor` и `RedactingCompactJsonFormatter`: расширена регулярка `ConnectionPasswordRegex` для паролей в одинарных/двойных кавычках (`\"`, `""`), с `\` и с незакрытой кавычкой до конца строки (`""|$`, `(?:'|$)`); редактирование `Exception` (`@x`) и свойств перенесено в `RedactingCompactJsonFormatter` **до** сериализации в JSON (`CompactJsonFormatter`), что гарантирует валидный JSON при любых спецсимволах в секретах; добавлены 3 unit-теста в `SensitiveDataRedactionTests` (включая `Redact_TruncatedQuotedPassword_MasksUntilEndOfString`);
+  - `EventService` и `ObservabilityTests`: для клиентских 4xx-исходов `ingest` (`validation_failed`, `payload_too_large`) статус спана оставлен `Unset` вместо `Error` (сохранены теги `hookrelay.ingest.status`; `ActivityStatusCode.Error` на `deliver` сохраняется);
+  - обновлены актуальные результаты проверки в `docs/PROGRESS.md` (306 unit + 198 integration = 504/504).
+- Пакеты: новых пакетов не добавлялось.
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build` (306 unit + 198 integration = 504/504 зелёные).
+
+### 2026-12-13 — Вторая доработка этапа 5 по итогам ревью (`Review.md`)
+- Сделано: устранены все 9 замечаний второго ревью (Major 1–3, Minor 4–6, Nit 7–9):
+  - `HookRelayTelemetry`: заданы `InstrumentAdvice` с границами бакетов в секундах для `hookrelay.delivery.attempt.duration` (`0.005..60`), `hookrelay.delivery.lag` (`0.01..3600`) и `hookrelay.claim.batch_size` (`1..500`);
+  - `Api/Program.cs` и `Worker/WorkerHost.cs`: удалён `.AddHttpClientInstrumentation()` из `.WithMetrics(...)` (сохранён в `.WithTracing(...)`), чтобы исключить высококардинальные метки `server.address`/`server.port`/`dns.question.name` с хостами endpoint'ов tenant'ов;
+  - `SensitiveDataRedactor`: из `BearerTokenRegex` и `ConnectionPasswordRegex` исключён `\`, а `WebhookSecretRegex` и `FullApiKeyRegex` переведены на lookahead вместо завершающего `\b` (полностью маскируются base64-хвосты `==` у `whsec_`);
+  - `DataProtectionKeysOptions` / `DataProtectionExtensions` / `docker-compose.yml`: добавлен флаг `RequireKeysPath` (включён в Docker `api` и `worker`) и `DataProtectionKeysPathWarningHostedService` (логирует `Warning` вне `Development`, если `KeysPath` не задан);
+  - `WebhookSender` / `EventService`: неуспешные попытки доставки, ошибки подготовки (`PreparationError`) и отменённые попытки (`outcome = cancelled`) помечаются `ActivityStatusCode.Error`;
+  - `DatabaseConnectivityProbe`: таймаут проверки использует `TimeProvider`; `QueueMetricsWorker`: вынесена именованная константа `StalenessMultiplier = 3`;
+  - добавлены 11 unit-тестов (`EmptyClaimFilterProcessorTests`, `SensitiveDataRedactionTests`, `OptionsValidationTests`, `WebhookSenderTests`) и 4 интеграционных проверки (`OpenTelemetryMetrics_ExportedFromApiAndWorker_UsesSecondBucketsAndZeroHighCardinalityTags`, `ParentSpanId` + `ActivityStatusCode.Error`, `DataProtection_ProductionWithEmptyKeysPath_LogsStartupWarning`, `ValidateOnStart` для `RequireKeysPath`).
+- Пакеты: новых пакетов не добавлялось; проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build`, `dotnet list package --vulnerable --include-transitive`, `docker compose --profile full up -d --build` + `.\deploy\smoke.ps1`.
+
+### 2026-12-13 — Доработка этапа 5 по итогам первого ревью (`Review.md`)
+- Сделано: устранены все замечания первого ревью (3 Major + 12 Minor + 1 Nit по Spec; 2 Major + 5 Minor + 5 Nit по Standards):
+  - `deploy/grafana/dashboards/hookrelay-overview.json` и `deploy/grafana/provisioning/datasources/hookrelay-datasources.yaml`: gauge-выражения `hookrelay_deliveries_pending` и `hookrelay_endpoints_by_status` переведены с `sum` на `max` / `max by (status)`, добавлен явный provisioning датасорсов (`prometheus`, `tempo`, `loki`, `pyroscope`), смонтированный в `docker-compose.yml`;
+  - `HookRelayLogEnricher` перенесён в `HookRelay.Infrastructure/Observability/` (удалены копии из `Api` и `Worker`), добавлен `RedactingCompactJsonFormatter`, в `Api` и `Worker` для `System.Net.Http.HttpClient` выставлен минимальный уровень `Warning`;
+  - `DataProtectionKeysOptions` + `AddHookRelayDataProtection()` через `IConfigureOptions<KeyManagementOptions>` в `Infrastructure`, `DatabaseOptions.HealthCheckTimeoutSeconds` (`3`), сужены `catch` в health-проверках (`NpgsqlException`/`TimeoutException`/`SocketException`) и добавлен `try/catch` в `WorkerHealthServer`;
+  - `QueueMetricsSnapshot` вынесен в DI-синглтон с `TimeProvider` и TTL-проверкой, `QueueMetricsWorker` создаёт gauge-метрики через `IMeterFactory`;
+  - в `DeliveryClaimer` (`ClaimSql`/`ProbeClaimSql`) возвращается `previous_status`, `hookrelay.delivery.lag` пишется только для доставок из `pending`, фильтрация пустых `claim`-спанов перенесена в `EmptyClaimFilterProcessor`, в `EventService` спан `ingest` начинается до валидации, в `DeliveryDispatcher` таймаут shutdown учитывается в `hookrelay.deliveries.attempts` (`outcome=timeout`);
+  - оформлен [ADR-0005](adr/0005-worker-health-endpoint.md), синхронизированы разделы 11 и 13 [ARCHITECTURE.md](ARCHITECTURE.md), порты в `docker-compose.yml` привязаны к `127.0.0.1`, добавлено предупреждение о безопасности демо-профиля в `README.md` и скрипт [deploy/smoke.ps1](file:///D:/Users/repos/HookRelay/deploy/smoke.ps1);
+  - добавлены unit- и интеграционные тесты (`RedactingCompactJsonFormatter`, `QueueMetricsSnapshot`, `DatabaseOptions.HealthCheckTimeoutSeconds`, `DisableParallelization = true` в `PostgresDatabaseSuite`, сквозной тест `DataProtection` на реальных `ApiFactory` + `WorkerHost`, негативные сценарии в логах, конфликт порта `WorkerHealthServer`, проверка `lag` при reclaim и спан отказа валидации).
+- Пакеты: новых пакетов не добавлялось; в `HookRelay.Infrastructure.csproj` подключены уже имевшиеся `Microsoft.AspNetCore.DataProtection` (`10.0.15`, MIT) и `Serilog.Formatting.Compact` (`3.1.0`, Apache-2.0); из `Directory.Packages.props` удалены неиспользуемые `Microsoft.AspNetCore.DataProtection.Abstractions`, `Microsoft.Extensions.Hosting`, `Microsoft.Extensions.Options.DataAnnotations`.
+- Как проверить: см. актуальную запись выше.
+
+### 2026-12-13 — Этап 5 — Наблюдаемость и эксплуатация
+- Сделано:
+  - централизована телеметрия `HookRelayTelemetry` (`Meter` и `ActivitySource` `"HookRelay"`): реализованы все 9 метрик из `ARCHITECTURE.md` §11 плюс глобальный observable gauge `hookrelay.endpoints.by_status` (`status` = `active`/`circuit_open`/`disabled`), обновляемый `QueueMetricsWorker` раз в 10 с (`Worker:QueueMetricsIntervalSeconds`), без меток высокой кардинальности; добавлены спаны `ingest` (`EventService`), `claim` (`DeliveryClaimer`) и `deliver` (`WebhookSender` с `ActivityLink` на сохранённый `events.traceparent` и сохранением сквозного `TraceId`);
+  - в `HookRelay.Core` добавлен `SensitiveDataRedactor`, а в `Api` и `Worker` — `HookRelayLogEnricher` для Serilog (явные `TraceId`/`SpanId` и маскирование полных ключей `hr_live_*` при сохранении 16-символьного `key_prefix`, секретов `whsec_*`, подписей `v1=*`, заголовков `Bearer`, паролей БД и чувствительных свойств);
+  - реализованы `DatabaseConnectivityProbe`, `DatabaseHealthCheck` (`Api` `/health/ready` → `SELECT 1;`), `WorkerSchemaHealthCheck` (`Worker` `/health/ready` → `SELECT 1 FROM deliveries LIMIT 0;`) и опциональный `WorkerHealthServer` (тонкий Kestrel на `Worker:HealthUrl`, вызывающий `HealthCheckService` основного DI-контейнера; по умолчанию выключен);
+  - добавлен `DataProtectionOptions` (`DataProtection:KeysPath`) для общего хранения ключей Data Protection между `Api` и `Worker` через том `dpkeys`;
+  - добавлены `.dockerignore`, multi-stage Dockerfile'ы (`deploy/docker/api.Dockerfile`, `worker.Dockerfile`, `sample-receiver.Dockerfile` на `aspnet:10.0`, пользователь `$APP_UID`, без `HEALTHCHECK`), provisioning и дашборд Grafana (`deploy/grafana/dashboards/hookrelay-overview.json`, 12 панелей), профиль `full` в `docker-compose.yml`, скрипт `deploy/demo.ps1` и раздел «5-minute demo» в `README.md`;
+  - добавлены 31 unit-тест (`OptionsValidationTests`, `SensitiveDataRedactionTests`) и 13 интеграционных тестов (`ObservabilityTests`, `HealthEndpointTests`, `DatabaseHealthEndpointTests`, `OptionsStartupTests`, `WorkerStartupTests`); проверен живой стек `docker compose --profile full up -d --build`, `.\deploy\demo.ps1 -EventCount 10`, режим хаоса (`circuit_open`), наличие дашборда и живых метрик в Grafana/Prometheus и отсутствие секретов в логах контейнеров.
+- Решения: согласованы с владельцем и отражены в `docs/ARCHITECTURE.md` §11 (см. «Решения и отклонения от документов»).
+- Пакеты: новых пакетов не добавлялось; из `HookRelay.Worker.csproj` удалены 3 избыточных `<PackageReference>` (`Microsoft.AspNetCore.DataProtection`, `Microsoft.Extensions.Hosting`, `Microsoft.Extensions.Options.DataAnnotations`) после добавления `<FrameworkReference Include="Microsoft.AspNetCore.App" />` (`NU1510`); проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
+- Следующий шаг: независимое ревью этапа 5 и ручная проверка владельцем (читаемость дашборда в Grafana за 10 секунд, Dockerfile'ы, отсутствие секретов в образах и логах), локальный коммит и переход к этапу 6 («Производительность и документация»).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build` (475/475 зелёные), `dotnet list package --vulnerable --include-transitive`, `docker compose --profile full up -d --build` + `.\deploy\demo.ps1`.
 
 ### 2026-12-08 — Ревью и доработка этапа 4
 - Сделано: устранены все 4 Major и 5 Minor замечаний по итогам независимого ревью этапа 4:
@@ -36,8 +94,9 @@
   - `DeleteDeliveriesBatchSql`: `Delete on deliveries d` → `CTE target` (`Limit` → `LockRows` → `Index Scan using ix_deliveries_retention`);
   - `DeleteEventsBatchSql`: `Delete on events e` → `CTE target` (`Limit` → `LockRows` → `Sort` → `Hash Right Anti Join` по `ix_deliveries_event_id` и `Bitmap Index Scan on ix_events_created_at`).
 - Пакеты: новых пакетов не добавлялось; проверка `dotnet list package --vulnerable --include-transitive` уязвимостей не выявила (0/8 проектов).
-- Следующий шаг: приёмка владельцем, локальный коммит этапа 4 и переход к этапу 5 («Наблюдаемость и эксплуатация»).
-- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build` (3 прогона подряд, 431/431 зелёные), `dotnet list package --vulnerable --include-transitive`.
+- Приёмка этапа 4: критерии `docs/STAGES.md` проверены (все автотесты и `ADR-0004` выполнены, `git diff 2b0cfd52..70d45e4 -- tests/` без пропусков и ослаблений, утечек секретов нет, ручной сценарий с `SampleReceiver` в режиме хаоса оставлен на ручную проверку владельцем).
+- Следующий шаг: при желании зафиксировать обновление `docs/PROGRESS.md` локальным коммитом и перейти к этапу 5 («Наблюдаемость и эксплуатация»).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), `dotnet test -c Release --no-build` (431/431 зелёные), `dotnet list package --vulnerable --include-transitive`.
 
 ### 2026-12-07 — Этап 4 — Надёжность и защита
 - Сделано:
@@ -145,14 +204,11 @@
 |---|---|---|---|
 | `coverlet.collector` | 6.0.4 | MIT | Сбор покрытия тестами (шаблон xUnit) |
 | `EFCore.NamingConventions` | 10.0.1 | Apache-2.0 | Соглашение `snake_case` для EF Core / PostgreSQL |
-| `Microsoft.AspNetCore.DataProtection` | 10.0.15 | MIT | Расшифровка секретов подписи endpoint'ов в `HookRelay.Worker` (общее приложение `"HookRelay"`) |
-| `Microsoft.AspNetCore.DataProtection.Abstractions` | 10.0.15 | MIT | Шифрование секретов подписи endpoint'ов (`whsec_…`) в `Infrastructure` |
+| `Microsoft.AspNetCore.DataProtection` | 10.0.15 | MIT | Шифрование и расшифровка секретов endpoint'ов в `Infrastructure`, `Api` и `Worker` (общее приложение `"HookRelay"`) |
 | `Microsoft.AspNetCore.Mvc.Testing` | 10.0.15 | MIT | `WebApplicationFactory` для интеграционных тестов API |
 | `Microsoft.AspNetCore.OpenApi` | 10.0.15 | MIT | Генерация OpenAPI-документации |
 | `Microsoft.EntityFrameworkCore.Design` | 10.0.15 | MIT | Генерация миграций EF Core (`dotnet ef`, `PrivateAssets=all`) |
-| `Microsoft.Extensions.Hosting` | 10.0.15 | MIT | Хост фоновой службы `HookRelay.Worker` |
 | `Microsoft.Extensions.Http` | 10.0.15 | MIT | `IHttpClientFactory` / `SocketsHttpHandler` для `WebhookSender` в `Infrastructure` |
-| `Microsoft.Extensions.Options.DataAnnotations` | 10.0.15 | MIT | Валидация Options через DataAnnotations в Worker |
 | `Microsoft.Extensions.TimeProvider.Testing` | 10.11.1 | MIT | `FakeTimeProvider` для детерминированных тестов |
 | `Microsoft.NET.Test.Sdk` | 17.14.1 | MIT | Инфраструктура запуска тестов .NET |
 | `Npgsql.EntityFrameworkCore.PostgreSQL` | 10.0.4 | PostgreSQL | Провайдер EF Core для PostgreSQL |
@@ -181,6 +237,12 @@
 - В `EventService.IngestEventAsync` по согласованию с владельцем допущен параметризованный `FromSqlInterpolated("SELECT * FROM endpoints ... FOR SHARE")` (сверх `claim`/`cleanup` в `AGENTS.md`) для сериализации fan-out с конкурентным `DELETE`/`PATCH` endpoint'а без блокировки параллельных `POST /v1/events`.
 - Для этапа 3 по согласованию с владельцем: `DeliveryOptions.BackoffBaseSeconds` и `BackoffCapSeconds` переведены в `double` (с сохранением значений по умолчанию `5.0` и `3600.0`), в `WorkerOptions` добавлены `ClaimPollIntervalMilliseconds` (500) и `DatabaseReadyRetrySeconds` (2), Data Protection в `Api` и `Worker` настроен с общим `SetApplicationName("HookRelay")`, `GET /v1/deliveries` возвращает краткие элементы без `attempts` (отражено в `docs/API.md`).
 - Для этапа 4 ([ADR-0004](adr/0004-circuit-breaker.md)) по согласованию с владельцем: добавлены `Circuit:MaxTripsBeforeDisable` (5), `Worker:ProbePollIntervalMilliseconds` (5000), `Worker:ShutdownDrainTimeoutSeconds` (30) и `Delivery:MaxBulkReplayCount` (1000); время расписания (`next_attempt_at`, `circuit_open_until`) сравнивается с `@now` из `TimeProvider`, а короткие lease (`locked_until`, `probe_locked_until`) — строго с `now()` БД (синхронизировано в `docs/ARCHITECTURE.md`); при `replay`/`replay-failed`/`test` удалённый endpoint возвращает `404 Not Found`, неудалённый `disabled` endpoint — `403 Forbidden`, а превышение `MaxBulkReplayCount` — `422 Unprocessable Entity` (отражено в `docs/API.md`); допущены параметризованные `FromSqlInterpolated(... FOR SHARE/FOR UPDATE)` в `DeliveryResultWriter`, `DeliveryReplayService` и `EndpointService.SendTestEventAsync`, а также сессионная advisory-блокировка `pg_try_advisory_lock`/`pg_advisory_unlock` в `RetentionCleanupService` для исключения `40P01` при конкурентной очистке таблиц с самоссылочным `deliveries.replay_of`.
+- Для этапа 5 по согласованию с владельцем:
+  - ключи Data Protection между `Api` и `Worker` в Docker сохраняются на общем томе `dpkeys` через настройку `DataProtection:KeysPath` (без новых пакетов и миграций);
+  - добавлен глобальный observable gauge `hookrelay.endpoints.by_status` (`status` = `active`/`circuit_open`/`disabled`) в том же 10-секундном опросе БД, в `docs/ARCHITECTURE.md` §11 отмечено, что агрегатные метрики не раскрывают данные отдельных tenant'ов;
+  - `HookRelay.Worker` сохраняет `Microsoft.NET.Sdk.Worker` с `<FrameworkReference Include="Microsoft.AspNetCore.App" />` и опциональным `WorkerHealthServer` (`Worker:HealthUrl`, выключен по умолчанию, `http://+:8081` в Docker), делегирующим `/health/live` и `/health/ready` в `HealthCheckService` основного DI-контейнера; решение зафиксировано в [ADR-0005](adr/0005-worker-health-endpoint.md); в Dockerfile'ах нет `HEALTHCHECK` (в compose используется `postgres: condition: service_healthy`);
+  - в `HealthEndpointTests` проверка `/health/ready` разделена на `GetHealthReady_WhenDatabaseAvailable_ReturnsOk` (`DatabaseApiFactory`) и `GetHealthReady_WhenDatabaseUnavailable_ReturnsServiceUnavailable` (`ApiFactory` с коротким таймаутом).
+  - в `HookRelay.Infrastructure` добавлены `Serilog.Formatting.Compact` и `Microsoft.AspNetCore.DataProtection` (без новых пакетов в решении), чтобы унифицировать `HookRelayLogEnricher`, `RedactingCompactJsonFormatter` и `AddHookRelayDataProtection()`.
 
 ## Вопросы к владельцу
 
@@ -188,4 +250,4 @@
 
 ## Техдолг и известные проблемы
 
-- —
+- На одном из прогонов наблюдалось однократное нестабильное падение существующего теста этапа 4 `ReliabilityTests.GracefulShutdown_DrainsInFlightAndReleasesUnstartedAndTimedOutLeases` (часть 2 ждёт `DeliveryStatus.InFlight` в БД вместо прихода HTTP-запроса на получатель перед `worker2.StopAsync()`; при отдельном и финальном полном прогонах тест прошёл без изменений).

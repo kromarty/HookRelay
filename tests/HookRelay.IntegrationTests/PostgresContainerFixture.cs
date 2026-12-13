@@ -32,7 +32,7 @@ public sealed class PostgresContainerFixture : IAsyncLifetime
     }
 }
 
-[CollectionDefinition(Name)]
+[CollectionDefinition(Name, DisableParallelization = true)]
 public sealed class PostgresDatabaseSuite : ICollectionFixture<PostgresContainerFixture>
 {
     public const string Name = "Postgres";

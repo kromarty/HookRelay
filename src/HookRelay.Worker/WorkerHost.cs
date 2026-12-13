@@ -1,6 +1,8 @@
 using HookRelay.Core.Options;
 using HookRelay.Infrastructure;
-using Microsoft.AspNetCore.DataProtection;
+using HookRelay.Infrastructure.Observability;
+using HookRelay.Infrastructure.Security;
+using HookRelay.Worker.Observability;
 using Microsoft.Extensions.Options;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
@@ -8,7 +10,6 @@ using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using Serilog;
-using Serilog.Formatting.Compact;
 
 namespace HookRelay.Worker;
 
@@ -22,7 +23,8 @@ public static class WorkerHost
             .ReadFrom.Configuration(builder.Configuration)
             .ReadFrom.Services(services)
             .Enrich.FromLogContext()
-            .WriteTo.Console(new CompactJsonFormatter()));
+            .Enrich.With<HookRelayLogEnricher>()
+            .WriteTo.Console(new RedactingCompactJsonFormatter()));
 
         builder.Services.AddSingleton(TimeProvider.System);
 
@@ -56,23 +58,29 @@ public static class WorkerHost
             .BindConfiguration(RetentionOptions.SectionName)
             .ValidateDataAnnotations();
 
-        builder.Services.AddDataProtection()
-            .SetApplicationName("HookRelay");
+        builder.Services
+            .AddOptionsWithValidateOnStart<DataProtectionKeysOptions>()
+            .BindConfiguration(DataProtectionKeysOptions.SectionName)
+            .ValidateDataAnnotations();
+
+        builder.Services.AddHookRelayDataProtection();
         builder.Services.AddHookRelayInfrastructure();
+
+        builder.Services
+            .AddHealthChecks()
+            .AddCheck<WorkerSchemaHealthCheck>("database_schema", tags: ["ready"]);
 
         builder.Services
             .AddOpenTelemetry()
             .WithTracing(tracing =>
             {
                 tracing
-                    .AddSource("HookRelay")
+                    .AddSource(HookRelayTelemetry.ActivitySourceName)
                     .AddHttpClientInstrumentation();
             })
             .WithMetrics(metrics =>
             {
-                metrics
-                    .AddMeter("HookRelay")
-                    .AddHttpClientInstrumentation();
+                metrics.AddMeter(HookRelayTelemetry.MeterName);
             });
 
         builder.Services.ConfigureOpenTelemetryTracerProvider((sp, tracing) =>
@@ -86,7 +94,9 @@ public static class WorkerHost
                 {
                     Endpoint = new Uri(otelOptions.OtlpEndpoint, UriKind.Absolute)
                 };
-                tracing.AddProcessor(new BatchActivityExportProcessor(new OtlpTraceExporter(exporterOptions)));
+                tracing.AddProcessor(
+                    new EmptyClaimFilterProcessor(
+                        new BatchActivityExportProcessor(new OtlpTraceExporter(exporterOptions))));
             }
         });
 
@@ -139,9 +149,13 @@ public static class WorkerHost
         builder.Services.AddSingleton<DatabaseSchemaWaiter>();
         builder.Services.AddSingleton<EndpointConcurrencyLimiter>();
         builder.Services.AddSingleton<DeliveryDispatcher>();
+        // Register WorkerHealthServer first so it stops last after DeliveryDispatcherWorker drains in-flight deliveries.
+        builder.Services.AddSingleton<WorkerHealthServer>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<WorkerHealthServer>());
         builder.Services.AddHostedService<HeartbeatWorker>();
         builder.Services.AddHostedService<DeliveryDispatcherWorker>();
         builder.Services.AddHostedService<RetentionWorker>();
+        builder.Services.AddHostedService<QueueMetricsWorker>();
 
         return builder;
     }

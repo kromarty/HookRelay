@@ -106,7 +106,8 @@ public sealed partial class DeliveryResultWriter
 
         await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
 
-        // Lock endpoints before deliveries to match EndpointService.DeleteEndpointAsync and prevent 40P01 deadlocks.
+        // Lock endpoints with FOR NO KEY UPDATE before deliveries so updates to circuit state
+        // remain serialized with DELETE/PATCH (FOR UPDATE) without blocking concurrent fan-out (FOR KEY SHARE).
         var endpointSnapshot = await _dbContext.Endpoints
             .FromSqlInterpolated(
                 $"""
@@ -114,7 +115,7 @@ public sealed partial class DeliveryResultWriter
                 FROM endpoints
                 WHERE id = {delivery.EndpointId}
                   AND deleted_at IS NULL
-                FOR UPDATE
+                FOR NO KEY UPDATE
                 """)
             .AsNoTracking()
             .Select(e => new CircuitBreakerSnapshot(

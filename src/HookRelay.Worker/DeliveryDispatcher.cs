@@ -82,6 +82,7 @@ public sealed partial class DeliveryDispatcher
         });
 
         using var availableSlots = new SemaphoreSlim(capacity, capacity);
+        using var workCompletedSignal = new SemaphoreSlim(0, 1);
         using var stopOrAbortCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, abortToken);
         using var drainCts = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _timeProvider);
         using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(drainCts.Token, abortToken);
@@ -111,6 +112,7 @@ public sealed partial class DeliveryDispatcher
             .Select(_ => RunSenderLoopAsync(
                 channel.Reader,
                 availableSlots,
+                workCompletedSignal,
                 stoppingToken,
                 stopOrAbortCts.Token,
                 sendCts.Token,
@@ -122,6 +124,7 @@ public sealed partial class DeliveryDispatcher
             await RunClaimerLoopAsync(
                 channel.Writer,
                 availableSlots,
+                workCompletedSignal,
                 deliveryOptions.ClaimBatchSize,
                 TimeSpan.FromMilliseconds(workerOptions.ClaimPollIntervalMilliseconds),
                 TimeSpan.FromMilliseconds(workerOptions.ProbePollIntervalMilliseconds),
@@ -142,6 +145,7 @@ public sealed partial class DeliveryDispatcher
     private async Task RunClaimerLoopAsync(
         ChannelWriter<ClaimedDelivery> writer,
         SemaphoreSlim availableSlots,
+        SemaphoreSlim workCompletedSignal,
         int batchSize,
         TimeSpan pollInterval,
         TimeSpan probeInterval,
@@ -163,8 +167,13 @@ public sealed partial class DeliveryDispatcher
                     reservedSlots++;
                 }
 
+                // Drain any completion permit accumulated prior to this claim so we only wake on new completions.
+                _ = workCompletedSignal.Wait(0, stopToken);
+
                 var requestedCount = reservedSlots;
                 var totalClaimed = 0;
+                var hadSaturatedBeforeClaim = false;
+                var hitConcurrencyCap = false;
                 var now = _timeProvider.GetUtcNow();
 
                 await using (var scope = _scopeFactory.CreateAsyncScope())
@@ -186,10 +195,12 @@ public sealed partial class DeliveryDispatcher
                     var remainingSlots = requestedCount - totalClaimed;
                     if (remainingSlots > 0 && !stopToken.IsCancellationRequested)
                     {
-                        var snapshot = _concurrencyLimiter.GetClaimedCountsSnapshot();
+                        var (snapshot, saturated) = _concurrencyLimiter.GetClaimedCountsSnapshotWithSaturation();
+                        hadSaturatedBeforeClaim = saturated;
                         var claimed = await claimer.ClaimBatchAsync(WorkerId, remainingSlots, snapshot, stopToken);
                         if (claimed.Count > 0)
                         {
+                            hitConcurrencyCap = DidAnyEndpointReachConcurrencyCap(claimed, snapshot);
                             LogBatchClaimed(_logger, WorkerId, claimed.Count);
                             totalClaimed += EnqueueClaimed(writer, availableSlots, claimed, ref reservedSlots);
                         }
@@ -204,7 +215,19 @@ public sealed partial class DeliveryDispatcher
 
                 if (totalClaimed < requestedCount)
                 {
-                    await Task.Delay(pollInterval, _timeProvider, stopToken);
+                    var saturatedNow = _concurrencyLimiter.HasSaturatedEndpoint();
+                    if (hitConcurrencyCap && !saturatedNow)
+                    {
+                        // A capped endpoint already completed and freed its slot during enqueue; claim next batch immediately.
+                        continue;
+                    }
+
+                    var shouldWakeOnCompletion = hadSaturatedBeforeClaim || hitConcurrencyCap || saturatedNow;
+                    await WaitForNextPollOrWorkCompletedAsync(
+                        workCompletedSignal,
+                        pollInterval,
+                        wakeOnCompletion: shouldWakeOnCompletion,
+                        stopToken);
                 }
             }
             catch (OperationCanceledException) when (stopToken.IsCancellationRequested)
@@ -227,6 +250,31 @@ public sealed partial class DeliveryDispatcher
                 await Task.Delay(pollInterval, _timeProvider, stopToken);
             }
         }
+    }
+
+    private static bool DidAnyEndpointReachConcurrencyCap(
+        IReadOnlyList<ClaimedDelivery> claimed,
+        IReadOnlyDictionary<Guid, int>? inFlightSnapshot)
+    {
+        Dictionary<Guid, int>? batchCounts = null;
+        foreach (var item in claimed)
+        {
+            var effectiveMax = Math.Max(1, item.MaxConcurrency);
+            var existing = inFlightSnapshot is not null && inFlightSnapshot.TryGetValue(item.EndpointId, out var prev)
+                ? prev
+                : 0;
+
+            batchCounts ??= new Dictionary<Guid, int>();
+            var updatedBatchCount = batchCounts.GetValueOrDefault(item.EndpointId) + 1;
+            batchCounts[item.EndpointId] = updatedBatchCount;
+
+            if (existing + updatedBatchCount >= effectiveMax)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private int EnqueueClaimed(
@@ -255,9 +303,34 @@ public sealed partial class DeliveryDispatcher
         return enqueued;
     }
 
+    private async Task WaitForNextPollOrWorkCompletedAsync(
+        SemaphoreSlim workCompletedSignal,
+        TimeSpan pollInterval,
+        bool wakeOnCompletion,
+        CancellationToken stopToken)
+    {
+        if (!wakeOnCompletion)
+        {
+            await Task.Delay(pollInterval, _timeProvider, stopToken);
+            return;
+        }
+
+        using var timeoutCts = new CancellationTokenSource(pollInterval, _timeProvider);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken, timeoutCts.Token);
+        try
+        {
+            await workCompletedSignal.WaitAsync(linkedCts.Token);
+        }
+        catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !stopToken.IsCancellationRequested)
+        {
+            // Poll interval elapsed without a completion signal; proceed to next claim cycle.
+        }
+    }
+
     private async Task RunSenderLoopAsync(
         ChannelReader<ClaimedDelivery> reader,
         SemaphoreSlim availableSlots,
+        SemaphoreSlim workCompletedSignal,
         CancellationToken stoppingToken,
         CancellationToken stopOrAbortToken,
         CancellationToken sendToken,
@@ -287,8 +360,19 @@ public sealed partial class DeliveryDispatcher
             }
             finally
             {
-                _concurrencyLimiter.UnregisterClaimed(delivery.EndpointId);
+                var wasSaturated = _concurrencyLimiter.UnregisterClaimed(delivery.EndpointId);
                 availableSlots.Release();
+                if (wasSaturated && workCompletedSignal.CurrentCount == 0)
+                {
+                    try
+                    {
+                        workCompletedSignal.Release();
+                    }
+                    catch (SemaphoreFullException)
+                    {
+                        // Another sender already signalled claimer wakeup.
+                    }
+                }
             }
         }
     }

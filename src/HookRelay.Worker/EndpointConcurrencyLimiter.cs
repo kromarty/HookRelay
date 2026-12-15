@@ -37,14 +37,16 @@ public sealed class EndpointConcurrencyLimiter
         }
     }
 
-    public void UnregisterClaimed(Guid endpointId)
+    public bool UnregisterClaimed(Guid endpointId)
     {
         lock (_lock)
         {
             if (!_states.TryGetValue(endpointId, out var state))
             {
-                return;
+                return false;
             }
+
+            var wasSaturated = state.ClaimedCount >= state.MaxConcurrency;
 
             if (state.ClaimedCount > 0)
             {
@@ -52,29 +54,53 @@ public sealed class EndpointConcurrencyLimiter
             }
 
             CleanupIfIdleLocked(endpointId, state);
+            return wasSaturated;
         }
     }
 
-    public IReadOnlyDictionary<Guid, int>? GetClaimedCountsSnapshot()
+    public bool HasSaturatedEndpoint()
+    {
+        lock (_lock)
+        {
+            foreach (var state in _states.Values)
+            {
+                if (state.ClaimedCount >= state.MaxConcurrency)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
+
+    public (IReadOnlyDictionary<Guid, int>? Snapshot, bool HasSaturatedEndpoint) GetClaimedCountsSnapshotWithSaturation()
     {
         lock (_lock)
         {
             if (_states.Count == 0)
             {
-                return null;
+                return (null, false);
             }
 
             Dictionary<Guid, int>? snapshot = null;
+            var hasSaturated = false;
+
             foreach (var (endpointId, state) in _states)
             {
                 if (state.ClaimedCount > 0)
                 {
                     snapshot ??= new Dictionary<Guid, int>(_states.Count);
                     snapshot[endpointId] = state.ClaimedCount;
+
+                    if (state.ClaimedCount >= state.MaxConcurrency)
+                    {
+                        hasSaturated = true;
+                    }
                 }
             }
 
-            return snapshot;
+            return (snapshot, hasSaturated);
         }
     }
 

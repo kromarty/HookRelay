@@ -23,22 +23,99 @@ jobs:
         with:
           global-json-file: global.json
 
-      # Until stage 0 creates HookRelay.slnx the steps below are skipped, so the first commits are not red.
       - name: Restore
-        if: ${{ hashFiles('*.slnx') != '' }}
         run: dotnet restore
 
       - name: Build
-        if: ${{ hashFiles('*.slnx') != '' }}
         run: dotnet build -c Release --no-restore
 
       # Integration tests use Testcontainers; Docker is available on ubuntu-latest runners.
       - name: Test
-        if: ${{ hashFiles('*.slnx') != '' }}
-        run: dotnet test -c Release --no-build
+        run: dotnet test -c Release --no-build --logger "trx;LogFilePrefix=results" --results-directory TestResults
+
+      - name: Publish test summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          import xml.etree.ElementTree as ET
+          from datetime import datetime
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+
+          trx_files = sorted(glob.glob("TestResults/**/*.trx", recursive=True))
+          lines = ["## Test Results", ""]
+
+          if not trx_files:
+              lines.append("_No `.trx` test result files were produced._")
+          else:
+              lines.append("| Test suite | Total | Passed | Failed | Skipped | Duration |")
+              lines.append("|---|---|---|---|---|---|")
+
+              sum_total = sum_passed = sum_failed = sum_skipped = 0
+              sum_seconds = 0.0
+
+              for path in trx_files:
+                  root = ET.parse(path).getroot()
+                  ns = ""
+                  if root.tag.startswith("{"):
+                      ns = root.tag.split("}", 1)[0] + "}"
+
+                  counters = root.find(f".//{ns}ResultSummary/{ns}Counters")
+                  times = root.find(f"{ns}Times")
+                  test_method = root.find(f".//{ns}TestDefinitions/{ns}UnitTest/{ns}TestMethod")
+
+                  total = int(counters.attrib.get("total", 0)) if counters is not None else 0
+                  passed = int(counters.attrib.get("passed", 0)) if counters is not None else 0
+                  failed = int(counters.attrib.get("failed", 0)) if counters is not None else 0
+                  skipped = total - passed - failed
+
+                  duration_str = "-"
+                  if times is not None and "start" in times.attrib and "finish" in times.attrib:
+                      try:
+                          start = datetime.fromisoformat(times.attrib["start"].replace("Z", "+00:00"))
+                          finish = datetime.fromisoformat(times.attrib["finish"].replace("Z", "+00:00"))
+                          secs = max(0.0, (finish - start).total_seconds())
+                          sum_seconds += secs
+                          duration_str = f"{secs:.2f}s"
+                      except ValueError:
+                          pass
+
+                  suite_name = None
+                  if test_method is not None:
+                      code_base = test_method.attrib.get("codeBase", "")
+                      if code_base:
+                          suite_name = os.path.splitext(os.path.basename(code_base.replace("\\", "/")))[0]
+                  if not suite_name:
+                      suite_name = os.path.splitext(os.path.basename(path))[0]
+
+                  lines.append(f"| `{suite_name}` | {total} | {passed} | {failed} | {skipped} | {duration_str} |")
+
+                  sum_total += total
+                  sum_passed += passed
+                  sum_failed += failed
+                  sum_skipped += skipped
+
+              lines.append(f"| **Total** | **{sum_total}** | **{sum_passed}** | **{sum_failed}** | **{sum_skipped}** | **{sum_seconds:.2f}s** |")
+
+          with open(summary_path, "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults/**/*.trx
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Check vulnerable packages
-        if: ${{ hashFiles('*.slnx') != '' }}
         run: |
           dotnet list package --vulnerable --include-transitive 2>&1 | tee vulnerable.txt
           if grep -q "has the following vulnerable packages" vulnerable.txt; then

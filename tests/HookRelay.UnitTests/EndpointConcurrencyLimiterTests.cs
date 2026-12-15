@@ -81,5 +81,107 @@ public sealed class EndpointConcurrencyLimiterTests
         held.Dispose();
         limiter.TrackedEndpointCount.ShouldBe(0);
     }
+
+    [Fact]
+    public void UnregisterClaimed_ReturnsTrueOnlyWhenEndpointWasSaturated()
+    {
+        var limiter = new EndpointConcurrencyLimiter();
+        var endpointId = Guid.NewGuid();
+
+        limiter.UnregisterClaimed(endpointId).ShouldBeFalse();
+
+        limiter.RegisterClaimed(endpointId, 2);
+        limiter.UnregisterClaimed(endpointId).ShouldBeFalse();
+        limiter.TrackedEndpointCount.ShouldBe(0);
+
+        limiter.RegisterClaimed(endpointId, 2);
+        limiter.RegisterClaimed(endpointId, 2);
+        limiter.UnregisterClaimed(endpointId).ShouldBeTrue();
+        limiter.UnregisterClaimed(endpointId).ShouldBeFalse();
+        limiter.TrackedEndpointCount.ShouldBe(0);
+
+        // Dynamic max decrease below existing claimed count marks every release down to max as saturated.
+        limiter.RegisterClaimed(endpointId, 3);
+        limiter.RegisterClaimed(endpointId, 3);
+        limiter.RegisterClaimed(endpointId, 1);
+        limiter.UnregisterClaimed(endpointId).ShouldBeTrue();
+        limiter.UnregisterClaimed(endpointId).ShouldBeTrue();
+        limiter.UnregisterClaimed(endpointId).ShouldBeTrue();
+        limiter.TrackedEndpointCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public void HasSaturatedEndpoint_ReflectsClaimedCountAgainstDynamicMaxConcurrency()
+    {
+        var limiter = new EndpointConcurrencyLimiter();
+        var ep1 = Guid.NewGuid();
+        var ep2 = Guid.NewGuid();
+
+        limiter.HasSaturatedEndpoint().ShouldBeFalse();
+
+        limiter.RegisterClaimed(ep1, 2);
+        limiter.HasSaturatedEndpoint().ShouldBeFalse();
+
+        limiter.RegisterClaimed(ep1, 2);
+        limiter.HasSaturatedEndpoint().ShouldBeTrue();
+
+        limiter.RegisterClaimed(ep2, 4);
+        limiter.HasSaturatedEndpoint().ShouldBeTrue();
+
+        // Dynamically raising ep1 maxConcurrency to 4 brings claimed=3 below 4.
+        limiter.RegisterClaimed(ep1, 4);
+        limiter.HasSaturatedEndpoint().ShouldBeFalse();
+
+        limiter.RegisterClaimed(ep1, 4);
+        limiter.HasSaturatedEndpoint().ShouldBeTrue();
+
+        limiter.UnregisterClaimed(ep1).ShouldBeTrue();
+        limiter.HasSaturatedEndpoint().ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task GetClaimedCountsSnapshotWithSaturation_ReturnsCountsAndSaturationFlag()
+    {
+        var limiter = new EndpointConcurrencyLimiter();
+        var ep1 = Guid.NewGuid();
+        var ep2 = Guid.NewGuid();
+
+        var empty = limiter.GetClaimedCountsSnapshotWithSaturation();
+        empty.Snapshot.ShouldBeNull();
+        empty.HasSaturatedEndpoint.ShouldBeFalse();
+
+        // Active send slot without claimed entries does not populate snapshot.
+        using (var slot = await limiter.AcquireSendSlotAsync(ep1, 2))
+        {
+            var sendOnly = limiter.GetClaimedCountsSnapshotWithSaturation();
+            sendOnly.Snapshot.ShouldBeNull();
+            sendOnly.HasSaturatedEndpoint.ShouldBeFalse();
+        }
+
+        limiter.RegisterClaimed(ep1, 2);
+        limiter.RegisterClaimed(ep1, 2);
+        limiter.RegisterClaimed(ep2, 3);
+
+        var saturated = limiter.GetClaimedCountsSnapshotWithSaturation();
+        saturated.HasSaturatedEndpoint.ShouldBeTrue();
+        saturated.Snapshot.ShouldNotBeNull();
+        saturated.Snapshot[ep1].ShouldBe(2);
+        saturated.Snapshot[ep2].ShouldBe(1);
+
+        limiter.UnregisterClaimed(ep1).ShouldBeTrue();
+        var unsaturated = limiter.GetClaimedCountsSnapshotWithSaturation();
+        unsaturated.HasSaturatedEndpoint.ShouldBeFalse();
+        unsaturated.Snapshot.ShouldNotBeNull();
+        unsaturated.Snapshot[ep1].ShouldBe(1);
+        unsaturated.Snapshot[ep2].ShouldBe(1);
+
+        limiter.UnregisterClaimed(ep1).ShouldBeFalse();
+        limiter.UnregisterClaimed(ep2).ShouldBeFalse();
+
+        var finalSnapshot = limiter.GetClaimedCountsSnapshotWithSaturation();
+        finalSnapshot.Snapshot.ShouldBeNull();
+        finalSnapshot.HasSaturatedEndpoint.ShouldBeFalse();
+        limiter.TrackedEndpointCount.ShouldBe(0);
+    }
 }
 

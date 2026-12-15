@@ -331,7 +331,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum by (outcome) (rate(hookrelay_deliveries_attempts_total[1m]))",
+          "expr": "sum by (outcome) (rate(hookrelay_deliveries_attempts_total[5m]))",
           "legendFormat": "{{outcome}}",
           "refId": "A"
         }
@@ -358,7 +358,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum by (outcome, status_class) (rate(hookrelay_deliveries_attempts_total{outcome!=\"success\"}[1m]))",
+          "expr": "sum by (outcome, status_class) (rate(hookrelay_deliveries_attempts_total{outcome!=\"success\"}[5m]))",
           "legendFormat": "{{outcome}} ({{status_class}})",
           "refId": "A"
         }
@@ -385,7 +385,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum by (result) (rate(hookrelay_events_ingested_total[1m]))",
+          "expr": "sum by (result) (rate(hookrelay_events_ingested_total[5m]))",
           "legendFormat": "{{result}}",
           "refId": "A"
         }

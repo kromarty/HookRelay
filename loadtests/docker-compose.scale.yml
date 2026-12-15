@@ -1,0 +1,6 @@
+# Compose override for multi-worker load testing without host port 8081 collisions.
+# Usage: docker compose -f docker-compose.yml -f loadtests/docker-compose.scale.yml --profile full up -d --scale worker=2
+services:
+  worker:
+    ports: !reset []
+

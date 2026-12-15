@@ -1,0 +1,25 @@
+# Compose override for high-throughput performance benchmarks ("After" profile).
+# Raises PostgreSQL max_connections, sizes Npgsql pools, adjusts batching/concurrency/poll interval,
+# and lowers log verbosity to Warning to eliminate console JSON formatting overhead.
+# Usage: docker compose -f docker-compose.yml -f loadtests/docker-compose.tuned.yml --profile full up -d
+services:
+  postgres:
+    command: ["postgres", "-c", "max_connections=200"]
+
+  api:
+    environment:
+      Database__ConnectionString: Host=postgres;Port=5432;Database=hookrelay;Username=hookrelay;Password=hookrelay_dev;Maximum Pool Size=80
+      Serilog__MinimumLevel__Default: Warning
+
+  worker:
+    environment:
+      Database__ConnectionString: Host=postgres;Port=5432;Database=hookrelay;Username=hookrelay;Password=hookrelay_dev;Maximum Pool Size=40
+      Delivery__ClaimBatchSize: "100"
+      Delivery__SenderConcurrency: "64"
+      Worker__ClaimPollIntervalMilliseconds: "100"
+      Serilog__MinimumLevel__Default: Warning
+
+  sample-receiver:
+    environment:
+      Logging__LogLevel__Default: Warning
+

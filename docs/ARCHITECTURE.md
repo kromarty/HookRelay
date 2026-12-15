@@ -94,7 +94,7 @@ stateDiagram-v2
 
 1. Аутентификация по API-ключу → `tenant_id`.
 2. Валидация (`eventType`, размер и форма `payload`).
-3. Транзакция: `INSERT events`; выбрать подходящие endpoint'ы (`tenant_id`, статус ≠ `disabled`, совпадение типа события — `EventTypeMatcher` в `Core`); `INSERT deliveries` пачкой с `next_attempt_at = now()`.
+3. Транзакция: `INSERT events`; выбрать подходящие endpoint'ы (`tenant_id`, статус ≠ `disabled`, блокировка `FOR KEY SHARE`, совпадение типа события — `EventTypeMatcher` в `Core`); `INSERT deliveries` пачкой с `next_attempt_at = now()`. `FOR KEY SHARE` сериализуется с `PATCH`/`DELETE` (`FOR UPDATE`), не блокируя `DeliveryResultWriter` (`FOR NO KEY UPDATE`).
 4. Если сработал уникальный индекс идемпотентности (`SQLSTATE 23505`) — прочитать существующее событие и вернуть `200 OK` + `Idempotent-Replayed: true`. Никаких `500`.
 5. Ответ `202 Accepted`: `{ "eventId": "...", "deliveries": N }`.
 
@@ -106,10 +106,10 @@ stateDiagram-v2
 Claimer loop ──► Channel<ClaimedDelivery> (bounded) ──► N sender-задач ──► ResultWriter
 ```
 
-- **Claimer** периодически (и сразу, если канал почти пуст) забирает пачку deliveries SQL-запросом ниже и с периодичностью `Worker:ProbePollIntervalMilliseconds` запускает шаг half-open probe под зарезервированные слоты канала. Брать новую пачку можно только когда в канале есть место (backpressure); слот канала освобождается после завершения обработки доставки.
+- **Claimer** периодически (и сразу после завершения доставки, если какой-либо endpoint в процессе достиг потолка `maxConcurrency`, не делая лишних опросов при пустой ненасыщенной очереди) забирает пачку deliveries SQL-запросом ниже и с периодичностью `Worker:ProbePollIntervalMilliseconds` запускает шаг half-open probe под зарезервированные слоты канала. Брать новую пачку можно только когда в канале есть место (backpressure); слот канала освобождается после завершения обработки доставки.
 - **Канал** ограничен: `capacity = max(ClaimBatchSize * 2, SenderConcurrency)`.
 - **Sender** (`SenderConcurrency` задач): динамическое ограничение параллелизма на endpoint (`EndpointConcurrencyLimiter` в пределах процесса воркера, согласованное с admission control в `ClaimSql`), подпись, `HttpClient` с SSRF `ConnectCallback`, таймаут, чтение ограниченного фрагмента ответа.
-- **ResultWriter** в одной транзакции (блокировка `endpoints` → `deliveries` → `delivery_attempts`): обновляет здоровье endpoint'а по правилам [ADR-0004](adr/0004-circuit-breaker.md), условно обновляет delivery по `locked_by` и `attempt_count` (fencing) и добавляет запись в `delivery_attempts`. Если затронуто 0 строк, значит lease потерян и delivery забрал другой воркер: транзакция откатывается, результат отбрасывается, увеличивается метрика `hookrelay.lease.lost`.
+- **ResultWriter** в одной транзакции (блокировка `endpoints` `FOR NO KEY UPDATE` → `deliveries` → `delivery_attempts`): обновляет здоровье endpoint'а по правилам [ADR-0004](adr/0004-circuit-breaker.md), условно обновляет delivery по `locked_by` и `attempt_count` (fencing) и добавляет запись в `delivery_attempts`. Если затронуто 0 строк, значит lease потерян и delivery забрал другой воркер: транзакция откатывается, результат отбрасывается, увеличивается метрика `hookrelay.lease.lost`.
 - **Lease не продлевается**: `LeaseSeconds` (60) заметно больше таймаута попытки (10) плюс запись результата. Простота важнее; ограничение описано в ADR-0001.
 
 ### Claim-запрос
@@ -142,10 +142,10 @@ due_endpoints AS (
     ORDER BY oldest.min_next_attempt_at
 ),
 due AS (
-    SELECT picked.id
+    SELECT picked.id, picked.previous_status
     FROM due_endpoints de
     CROSS JOIN LATERAL (
-        SELECT d1.id
+        SELECT d1.id, d1.status AS previous_status
         FROM deliveries d1
         WHERE d1.endpoint_id = de.id
           AND (
@@ -165,7 +165,7 @@ SET status        = 'in_flight',
     attempt_count = d.attempt_count + 1
 FROM due
 WHERE d.id = due.id
-RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until;
+RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locked_until, d.next_attempt_at, due.previous_status;
 ```
 
 Что здесь важно и что проверяет ревьюер:
@@ -196,7 +196,7 @@ RETURNING d.id, d.tenant_id, d.event_id, d.endpoint_id, d.attempt_count, d.locke
 
 - `consecutive_failures >= FailureThreshold` при `status = 'active'` → `status = 'circuit_open'`, `circuit_trips = 1`, `circuit_open_until = @now + cooldown(1)`. Cooldown удваивается с каждым срабатыванием (`300 → 600 → 1200 → 2400 → 3600 с`) до `MaxCooldownSeconds`. Когда без успеха завершаются все `MaxTripsBeforeDisable` (5) открытий и проб (`nextTrips > MaxTripsBeforeDisable`), endpoint переходит в `disabled` (`disabled_reason = 'circuit_broken'`). Ожидающие доставки при `disabled` остаются в `pending`.
 - Deliveries endpoint'а в `circuit_open` и `disabled` в обычный claim не попадают.
-- **Half-open:** шаг probe в цикле Claimer ищет endpoint'ы в `circuit_open` с `circuit_open_until <= @now` (`TimeProvider`) и свободным `probe_locked_until` (`now()` БД). Воркер атомарно захватывает probe (`endpoints` `FOR UPDATE OF e SKIP LOCKED` → `JOIN LATERAL ... LIMIT 1 FOR UPDATE OF d SKIP LOCKED` → `probe_locked_until = d.locked_until = now() + lease`), получая ровно **одну** delivery и общий транзакционный fencing-токен `probe_locked_until`.
+- **Half-open:** шаг probe в цикле Claimer ищет endpoint'ы в `circuit_open` с `circuit_open_until <= @now` (`TimeProvider`) и свободным `probe_locked_until` (`now()` БД). Воркер атомарно захватывает probe (`endpoints` `FOR NO KEY UPDATE OF e SKIP LOCKED` → `JOIN LATERAL ... LIMIT 1 FOR UPDATE OF d SKIP LOCKED` → `probe_locked_until = d.locked_until = now() + lease`), получая ровно **одну** delivery и общий транзакционный fencing-токен `probe_locked_until`. Использование `FOR NO KEY UPDATE` на `endpoints` сохраняет неконфликтность с `FOR KEY SHARE` при параллельном приёме событий и при этом сериализуется с другими воркерами, `DeliveryResultWriter` и `PATCH`/`DELETE`.
 - **Защита от гонок переходов:** только активная half-open проба (совпадение `probe_locked_until` в `endpoints` и `ClaimedDelivery`) переводит `circuit_open → active` по `2xx` или удваивает cooldown при ошибке; запоздавшие до-аварийные `2xx` или ошибки in-flight запросов не отменяют cooldown и не накручивают `circuit_trips`. Подробное проектирование зафиксировано в [ADR-0004](adr/0004-circuit-breaker.md).
 
 ## 9. Подпись
@@ -248,3 +248,5 @@ Meter `HookRelay`, ActivitySource `HookRelay`. Метки с высокой ка
 4. PostgreSQL как очередь рассчитан на сотни и тысячи доставок в секунду, не на десятки тысяч. При росте — вынос очереди в Kafka или RabbitMQ и партиционирование `deliveries` (раздел «что дальше» в README).
 5. Таблица `deliveries` растёт: retention чистит её батчами; партиционирование по времени — вариант развития.
 6. В Docker-конфигурации для разработки и демо ключи Data Protection хранятся на общем томе `dpkeys` без дополнительного шифрования ключами KMS/сертификатом (`ProtectKeysWith*`); для продакшена требуется настроить защиту ключей в покое (например, через сертификат или KMS/Key Vault).
+7. **Потолок пропускной способности одного горячего endpoint'а:** для сериализации переходов circuit breaker `DeliveryResultWriter` блокирует строку `endpoints` режимом `FOR NO KEY UPDATE`, а каждая попытка фиксируется отдельной транзакцией (`COMMIT` + `fsync`). Из-за этого доставка на один нагруженный endpoint упирается в сериализацию по его строке и дисковый `fsync` (при потоке приёма `500/s` на WSL2: **`29–286 del/s`** во время активного приёма, **`123–316 del/s`** в среднем за весь прогон с учётом последующего дренажа, `first_attempt p99 = 17.4–91.5 с`), тогда как распределение нагрузки по нескольким endpoint'ам масштабируется горизонтально.
+8. **Деградация `ClaimSql` при тысячах активных endpoint'ов и отстающем `autovacuum`:** при накоплении неочищенных ссылок в `ix_deliveries_inflight_lease` планировщик PostgreSQL может переключать подзапрос `d0` с `Index Scan using ix_deliveries_endpoint_due` на `BitmapOr` (вплоть до ~`1.35 с` на ~`1 100` активных endpoint'ах в [PERFORMANCE.md §5.1](PERFORMANCE.md)). Смягчается агрессивными настройками `autovacuum` для `deliveries` и/или разделением веток `pending` и просроченных `in_flight` в `d0` через `UNION ALL`.

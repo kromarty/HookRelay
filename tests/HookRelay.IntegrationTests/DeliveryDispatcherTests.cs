@@ -9,6 +9,7 @@ using HookRelay.Api.Contracts;
 using HookRelay.Core.Entities;
 using HookRelay.Core.Options;
 using HookRelay.Infrastructure.Deliveries;
+using HookRelay.Infrastructure.Observability;
 using HookRelay.Infrastructure.Persistence;
 using HookRelay.SampleReceiver;
 using HookRelay.Verification;
@@ -25,6 +26,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using NpgsqlTypes;
 using Serilog;
@@ -1402,6 +1404,155 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
         details.LastStatusCode.ShouldBe(200);
         details.LastError.ShouldBeNull();
         details.Attempts.ShouldHaveSingleItem().StatusCode.ShouldBe(200);
+    }
+
+    [Fact]
+    public async Task Dispatcher_SingleEndpointLimitedConcurrency_ClaimsNextBatchWithoutWaitingFullPollInterval()
+    {
+        var received = 0;
+        var (receiverApp, webhookUri) = await StartHttpReceiverAsync(async (ctx, _) =>
+        {
+            Interlocked.Increment(ref received);
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            await ctx.Response.WriteAsync("ok");
+        });
+        await using var receiverScope = receiverApp;
+
+        using var apiFactory = CreateLocalDeliveryApiFactory();
+        using var client = apiFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Wakeup Poll Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(webhookUri.ToString(), "Limited Concurrency EP", ["wakeup.*"], 2, true));
+        epResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        const int totalEvents = 10;
+        for (var i = 0; i < totalEvents; i++)
+        {
+            using var evResp = await client.PostAsJsonAsync(
+                "/v1/events",
+                new { eventType = "wakeup.test", payload = new { index = i } });
+            evResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        }
+
+        // Inject FakeTimeProvider and a 60s poll interval that is never advanced:
+        // deliveries after the first 2 can only be claimed via completion wakeup.
+        var fakeTime = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        using var workerHost = BuildWorkerHost(
+            new Dictionary<string, string?>
+            {
+                ["Delivery:ClaimBatchSize"] = "50",
+                ["Delivery:SenderConcurrency"] = "16",
+                ["Worker:ClaimPollIntervalMilliseconds"] = "60000"
+            },
+            configureBuilder: builder =>
+            {
+                builder.Services.Replace(ServiceDescriptor.Singleton<TimeProvider>(fakeTime));
+            });
+
+        await workerHost.StartAsync();
+
+        await WaitUntilAsync(async () =>
+        {
+            await using var conn = new NpgsqlConnection(_fixture.ConnectionString);
+            await conn.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                "SELECT COUNT(*) FROM deliveries WHERE status = 'succeeded';",
+                conn);
+            return (long)(await cmd.ExecuteScalarAsync())! == totalEvents;
+        }, TimeSpan.FromSeconds(15), "All 10 deliveries did not complete via completion wakeup without advancing FakeTimeProvider.");
+
+        await workerHost.StopAsync(CancellationToken.None);
+
+        Volatile.Read(ref received).ShouldBe(totalEvents);
+
+        await using var verifyConn = new NpgsqlConnection(_fixture.ConnectionString);
+        await verifyConn.OpenAsync();
+        await using var badCmd = new NpgsqlCommand(
+            "SELECT COUNT(*) FROM deliveries WHERE attempt_count <> 1 OR status <> 'succeeded';",
+            verifyConn);
+        ((long)(await badCmd.ExecuteScalarAsync())!).ShouldBe(0L);
+    }
+
+    [Fact]
+    public async Task Dispatcher_NonSaturatedPartialBatch_DoesNotTriggerIdleClaimQueries()
+    {
+        var (receiverApp, webhookUri) = await StartHttpReceiverAsync(async (ctx, _) =>
+        {
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            await ctx.Response.WriteAsync("ok");
+        });
+        await using var receiverScope = receiverApp;
+
+        using var apiFactory = CreateLocalDeliveryApiFactory();
+        using var client = apiFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "No Idle Claim Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(webhookUri.ToString(), "Unsaturated EP", ["idlecheck.*"], 8, true));
+        epResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        const int totalEvents = 3;
+        for (var i = 0; i < totalEvents; i++)
+        {
+            using var evResp = await client.PostAsJsonAsync(
+                "/v1/events",
+                new { eventType = "idlecheck.test", payload = new { index = i } });
+            evResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        }
+
+        var batchClaimCalls = 0;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == HookRelayTelemetry.ActivitySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity =>
+            {
+                if (activity.OperationName == "claim"
+                    && Equals(activity.GetTagItem("hookrelay.claim.kind"), "batch"))
+                {
+                    Interlocked.Increment(ref batchClaimCalls);
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var fakeTime = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        using var workerHost = BuildWorkerHost(
+            new Dictionary<string, string?>
+            {
+                ["Delivery:ClaimBatchSize"] = "50",
+                ["Delivery:SenderConcurrency"] = "16",
+                ["Worker:ClaimPollIntervalMilliseconds"] = "60000"
+            },
+            configureBuilder: builder =>
+            {
+                builder.Services.Replace(ServiceDescriptor.Singleton<TimeProvider>(fakeTime));
+            });
+
+        await workerHost.StartAsync();
+
+        await WaitUntilAsync(async () =>
+        {
+            await using var conn = new NpgsqlConnection(_fixture.ConnectionString);
+            await conn.OpenAsync();
+            await using var cmd = new NpgsqlCommand(
+                "SELECT COUNT(*) FROM deliveries WHERE status = 'succeeded';",
+                conn);
+            return (long)(await cmd.ExecuteScalarAsync())! == totalEvents;
+        }, TimeSpan.FromSeconds(15), "3 deliveries did not succeed.");
+
+        // Allow any spurious completion-triggered claim loop to run if present.
+        await Task.Delay(250);
+        await workerHost.StopAsync(CancellationToken.None);
+
+        Volatile.Read(ref batchClaimCalls).ShouldBe(1);
     }
 }
 

@@ -207,8 +207,8 @@ public sealed partial class EventService
             throw;
         }
 
-        // Acquire FOR SHARE locks on active/circuit_open endpoints so concurrent DELETE/PATCH
-        // cannot race with fan-out and leave orphaned pending deliveries on deleted endpoints.
+        // Acquire FOR KEY SHARE locks on active/circuit_open endpoints so concurrent DELETE/PATCH (FOR UPDATE)
+        // cannot race with fan-out without blocking DeliveryResultWriter (FOR NO KEY UPDATE) on non-key columns.
         var candidateEndpoints = await _dbContext.Endpoints
             .FromSqlInterpolated(
                 $"""
@@ -218,7 +218,7 @@ public sealed partial class EventService
                   AND deleted_at IS NULL
                   AND status IN ('active', 'circuit_open')
                 ORDER BY id
-                FOR SHARE
+                FOR KEY SHARE
                 """)
             .AsNoTracking()
             .Select(e => new { e.Id, e.EventTypes })

@@ -50,7 +50,7 @@ services:
         condition: service_started
     environment:
       ASPNETCORE_URLS: http://+:8080
-      Database__ConnectionString: Host=postgres;Port=5432;Database=hookrelay;Username=hookrelay;Password=hookrelay_dev
+      Database__ConnectionString: Host=postgres;Port=5432;Database=hookrelay;Username=hookrelay;Password=hookrelay_dev;Maximum Pool Size=40
       Database__AutoMigrate: "true"
       Admin__ApiKey: ${HOOKRELAY_ADMIN_KEY:-hookrelay-dev-admin-key}
       Delivery__AllowHttp: "true"
@@ -77,7 +77,7 @@ services:
       lgtm:
         condition: service_started
     environment:
-      Database__ConnectionString: Host=postgres;Port=5432;Database=hookrelay;Username=hookrelay;Password=hookrelay_dev
+      Database__ConnectionString: Host=postgres;Port=5432;Database=hookrelay;Username=hookrelay;Password=hookrelay_dev;Maximum Pool Size=25
       Delivery__AllowHttp: "true"
       Delivery__AllowPrivateNetworks: "true"
       DataProtection__KeysPath: /var/hookrelay/dpkeys

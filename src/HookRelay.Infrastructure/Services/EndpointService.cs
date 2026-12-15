@@ -252,6 +252,27 @@ public sealed partial class EndpointService
 
         await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
 
+        // Acquire explicit FOR UPDATE row lock so PATCH serializes with FOR KEY SHARE fan-out and ping/replay transactions.
+        var lockedEndpointId = await _dbContext.Endpoints
+            .FromSqlInterpolated(
+                $"""
+                SELECT *
+                FROM endpoints
+                WHERE id = {endpointId}
+                  AND tenant_id = {tenantId}
+                  AND deleted_at IS NULL
+                FOR UPDATE
+                """)
+            .AsNoTracking()
+            .Select(e => (Guid?)e.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (!lockedEndpointId.HasValue)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return (null, true, null);
+        }
+
         var updatedRows = await _dbContext.Endpoints
             .Where(e => e.Id == endpointId && e.TenantId == tenantId && e.DeletedAt == null)
             .ExecuteUpdateAsync(
@@ -325,6 +346,27 @@ public sealed partial class EndpointService
         var now = _timeProvider.GetUtcNow();
 
         await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        // Acquire explicit FOR UPDATE row lock so DELETE serializes with FOR KEY SHARE fan-out and FOR NO KEY UPDATE writers.
+        var lockedEndpointId = await _dbContext.Endpoints
+            .FromSqlInterpolated(
+                $"""
+                SELECT *
+                FROM endpoints
+                WHERE id = {endpointId}
+                  AND tenant_id = {tenantId}
+                  AND deleted_at IS NULL
+                FOR UPDATE
+                """)
+            .AsNoTracking()
+            .Select(e => (Guid?)e.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (!lockedEndpointId.HasValue)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
 
         var deletedRows = await _dbContext.Endpoints
             .Where(e => e.Id == endpointId && e.TenantId == tenantId && e.DeletedAt == null)
@@ -407,7 +449,7 @@ public sealed partial class EndpointService
                 FROM endpoints
                 WHERE id = {endpointId}
                   AND tenant_id = {tenantId}
-                FOR SHARE
+                FOR KEY SHARE
                 """)
             .AsNoTracking()
             .Select(e => new { e.Id, e.Status, e.DeletedAt })

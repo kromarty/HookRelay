@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
@@ -6,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using HookRelay.Api.Contracts;
 using HookRelay.Core.Entities;
+using HookRelay.Infrastructure.Deliveries;
 using HookRelay.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -376,7 +378,7 @@ public sealed class EventEndpointsTests : IAsyncLifetime
 
         var endpoint = await CreateEndpointAsync(ingestClient, "https://example.com/hooks/race", ["order.*"], enabled: true);
 
-        // Start ingest; it will acquire FOR SHARE on endpoints, then pause right before inserting delivery
+        // Start ingest; it will acquire FOR KEY SHARE on endpoints, then pause right before inserting delivery
         var ingestTask = ingestClient.PostAsync(
             new Uri("/v1/events", UriKind.Relative),
             new StringContent(
@@ -386,7 +388,7 @@ public sealed class EventEndpointsTests : IAsyncLifetime
 
         await deliverySaveEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-        // Start DELETE while ingest holds FOR SHARE on endpoints; DELETE must block on UPDATE endpoints until ingest commits
+        // Start DELETE while ingest holds FOR KEY SHARE on endpoints; DELETE (FOR UPDATE) must block until ingest commits
         var deleteTask = deleteClient.DeleteAsync(new Uri($"/v1/endpoints/{endpoint.Id}", UriKind.Relative));
 
         // Give DELETE a brief moment to reach the row lock, then release ingest to finish inserting delivery & commit
@@ -413,6 +415,369 @@ public sealed class EventEndpointsTests : IAsyncLifetime
             connection);
         failedCmd.Parameters.AddWithValue("endpointId", endpoint.Id);
         ((long)(await failedCmd.ExecuteScalarAsync())!).ShouldBe(1L);
+    }
+
+    [Fact]
+    public async Task IngestEvent_ConcurrentWithPatchDisableEndpoint_SerializesOnEndpointLock()
+    {
+        var deliverySaveEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowDeliverySave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var barrierFactory = _fixture.Factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.AddSingleton(new BarrierOnDeliverySaveInterceptor(deliverySaveEntered, allowDeliverySave));
+                services.AddDbContext<HookRelayDbContext>((sp, options) =>
+                {
+                    options.AddInterceptors(sp.GetRequiredService<BarrierOnDeliverySaveInterceptor>());
+                });
+            });
+        });
+
+        using var ingestClient = barrierFactory.CreateClient();
+        using var patchClient = barrierFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(ingestClient, "Race Patch Tenant");
+        ingestClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+        patchClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        var endpoint = await CreateEndpointAsync(ingestClient, "https://example.com/hooks/patch-race", ["order.*"], enabled: true);
+
+        // Hold ingest inside transaction with FOR KEY SHARE on endpoints.
+        var ingestTask = ingestClient.PostAsync(
+            new Uri("/v1/events", UriKind.Relative),
+            new StringContent(
+                """{"eventType":"order.created","payload":{"patchRace":true}}""",
+                Encoding.UTF8,
+                "application/json"));
+
+        await deliverySaveEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // PATCH (FOR UPDATE) must block until ingest commits rather than racing past FOR KEY SHARE.
+        var patchTask = patchClient.PatchAsJsonAsync(
+            new Uri($"/v1/endpoints/{endpoint.Id}", UriKind.Relative),
+            new { enabled = false });
+
+        await Task.Delay(150);
+        patchTask.IsCompleted.ShouldBeFalse();
+
+        allowDeliverySave.SetResult();
+
+        using var ingestResp = await ingestTask.WaitAsync(TimeSpan.FromSeconds(10));
+        using var patchResp = await patchTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        ingestResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var ingested = (await ingestResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+        ingested.Deliveries.ShouldBe(1);
+        patchResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        await using var connection = new NpgsqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var statusCmd = new NpgsqlCommand(
+            "SELECT status FROM endpoints WHERE id = @endpointId;",
+            connection);
+        statusCmd.Parameters.AddWithValue("endpointId", endpoint.Id);
+        ((string)(await statusCmd.ExecuteScalarAsync())!).ShouldBe("disabled");
+    }
+
+    [Fact]
+    public async Task DeliveryResultWriter_ConcurrentWithIngestEvent_DoesNotBlockOnEndpointLock()
+    {
+        using var setupClient = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(setupClient, "NonBlocking Lock Tenant");
+        setupClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        var endpoint = await CreateEndpointAsync(setupClient, "https://example.com/hooks/concurrent", ["order.*"], enabled: true);
+
+        using var initialEventResp = await setupClient.PostAsJsonAsync(
+            "/v1/events",
+            new { eventType = "order.created", payload = new { seq = 1 } });
+        initialEventResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+
+        ClaimedDelivery claimed;
+        await using (var claimScope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var claimer = claimScope.ServiceProvider.GetRequiredService<DeliveryClaimer>();
+            var batch = await claimer.ClaimBatchAsync("lock-test-worker", 1);
+            claimed = batch.ShouldHaveSingleItem();
+        }
+
+        var deliverySaveEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowDeliverySave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var barrierFactory = _fixture.Factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.AddSingleton(new BarrierOnDeliverySaveInterceptor(deliverySaveEntered, allowDeliverySave));
+                services.AddDbContext<HookRelayDbContext>((sp, options) =>
+                {
+                    options.AddInterceptors(sp.GetRequiredService<BarrierOnDeliverySaveInterceptor>());
+                });
+            });
+        });
+
+        using var ingestClient = barrierFactory.CreateClient();
+        ingestClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        // Hold a second ingest holding FOR KEY SHARE on the same endpoint.
+        var ingestTask = ingestClient.PostAsync(
+            new Uri("/v1/events", UriKind.Relative),
+            new StringContent(
+                """{"eventType":"order.created","payload":{"seq":2}}""",
+                Encoding.UTF8,
+                "application/json"));
+
+        await deliverySaveEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            // DeliveryResultWriter uses FOR NO KEY UPDATE, which must proceed without waiting for ingest's FOR KEY SHARE.
+            await using var writeScope = _fixture.Factory.Services.CreateAsyncScope();
+            var writer = writeScope.ServiceProvider.GetRequiredService<DeliveryResultWriter>();
+            var writeStatus = await writer.WriteResultAsync(
+                claimed,
+                "lock-test-worker",
+                new DeliveryAttemptResult(
+                    DeliveryOutcomeKind.Success,
+                    DateTimeOffset.UtcNow,
+                    12,
+                    200,
+                    null,
+                    "ok"))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+
+            writeStatus.ShouldBe(DeliveryWriteStatus.Recorded);
+            ingestTask.IsCompleted.ShouldBeFalse();
+        }
+        finally
+        {
+            allowDeliverySave.SetResult();
+        }
+
+        using var ingestResp = await ingestTask.WaitAsync(TimeSpan.FromSeconds(10));
+        ingestResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+    }
+
+    [Fact]
+    public async Task ProbeClaim_ConcurrentWithIngestEvent_ClaimsProbeWithoutSkipping()
+    {
+        using var setupClient = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(setupClient, "Probe Lock Tenant");
+        setupClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        var endpoint = await CreateEndpointAsync(setupClient, "https://example.com/hooks/probe-lock", ["order.*"], enabled: true);
+
+        using var initialEventResp = await setupClient.PostAsJsonAsync(
+            "/v1/events",
+            new { eventType = "order.created", payload = new { seq = 1 } });
+        initialEventResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+
+        await using (var connection = new NpgsqlConnection(_fixture.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var openCmd = new NpgsqlCommand(
+                """
+                UPDATE endpoints
+                SET status = 'circuit_open',
+                    circuit_trips = 1,
+                    circuit_open_until = now() - interval '1 minute',
+                    probe_locked_until = NULL
+                WHERE id = @endpointId;
+                """,
+                connection);
+            openCmd.Parameters.AddWithValue("endpointId", endpoint.Id);
+            await openCmd.ExecuteNonQueryAsync();
+        }
+
+        var deliverySaveEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowDeliverySave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var barrierFactory = _fixture.Factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.AddSingleton(new BarrierOnDeliverySaveInterceptor(deliverySaveEntered, allowDeliverySave));
+                services.AddDbContext<HookRelayDbContext>((sp, options) =>
+                {
+                    options.AddInterceptors(sp.GetRequiredService<BarrierOnDeliverySaveInterceptor>());
+                });
+            });
+        });
+
+        using var ingestClient = barrierFactory.CreateClient();
+        ingestClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        // Hold an ingest transaction holding FOR KEY SHARE on the circuit_open endpoint.
+        var ingestTask = ingestClient.PostAsync(
+            new Uri("/v1/events", UriKind.Relative),
+            new StringContent(
+                """{"eventType":"order.created","payload":{"seq":2}}""",
+                Encoding.UTF8,
+                "application/json"));
+
+        await deliverySaveEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        try
+        {
+            // ProbeClaimSql uses FOR NO KEY UPDATE OF e SKIP LOCKED, which must claim without waiting for FOR KEY SHARE.
+            await using var claimScope = _fixture.Factory.Services.CreateAsyncScope();
+            var claimer = claimScope.ServiceProvider.GetRequiredService<DeliveryClaimer>();
+            var probes = await claimer.ClaimProbesAsync("probe-lock-worker", 1).WaitAsync(TimeSpan.FromSeconds(5));
+
+            var probe = probes.ShouldHaveSingleItem();
+            probe.EndpointId.ShouldBe(endpoint.Id);
+            probe.ProbeLockedUntil.HasValue.ShouldBeTrue();
+            ingestTask.IsCompleted.ShouldBeFalse();
+        }
+        finally
+        {
+            allowDeliverySave.SetResult();
+        }
+
+        using var ingestResp = await ingestTask.WaitAsync(TimeSpan.FromSeconds(10));
+        ingestResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+    }
+
+    [Fact]
+    public async Task DeleteEndpoint_ConcurrentWithIngestEvent_IngestWaitsAndCreatesZeroDeliveries()
+    {
+        var deleteLockHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowDelete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var barrierFactory = _fixture.Factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.AddSingleton(new BarrierBeforeEndpointUpdateCommandInterceptor(deleteLockHeld, allowDelete));
+                services.AddDbContext<HookRelayDbContext>((sp, options) =>
+                {
+                    options.AddInterceptors(sp.GetRequiredService<BarrierBeforeEndpointUpdateCommandInterceptor>());
+                });
+            });
+        });
+
+        using var deleteClient = barrierFactory.CreateClient();
+        using var ingestClient = barrierFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(deleteClient, "Reverse Delete Race Tenant");
+        deleteClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+        ingestClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        var endpoint = await CreateEndpointAsync(deleteClient, "https://example.com/hooks/reverse-delete", ["order.*"], enabled: true);
+
+        // Start DELETE first; it acquires FOR UPDATE and pauses before UPDATE endpoints.
+        var deleteTask = deleteClient.DeleteAsync(new Uri($"/v1/endpoints/{endpoint.Id}", UriKind.Relative));
+        await deleteLockHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var ingestTask = ingestClient.PostAsync(
+            new Uri("/v1/events", UriKind.Relative),
+            new StringContent(
+                """{"eventType":"order.created","payload":{"reverseDelete":true}}""",
+                Encoding.UTF8,
+                "application/json"));
+
+        try
+        {
+            await Task.Delay(150);
+            ingestTask.IsCompleted.ShouldBeFalse();
+        }
+        finally
+        {
+            allowDelete.SetResult();
+        }
+
+        using var deleteResp = await deleteTask.WaitAsync(TimeSpan.FromSeconds(10));
+        using var ingestResp = await ingestTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        deleteResp.StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        ingestResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+
+        var ingested = (await ingestResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+        ingested.Deliveries.ShouldBe(0);
+
+        await using var connection = new NpgsqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var countCmd = new NpgsqlCommand(
+            "SELECT COUNT(*) FROM deliveries WHERE endpoint_id = @endpointId;",
+            connection);
+        countCmd.Parameters.AddWithValue("endpointId", endpoint.Id);
+        ((long)(await countCmd.ExecuteScalarAsync())!).ShouldBe(0L);
+    }
+
+    [Fact]
+    public async Task PatchDisableEndpoint_ConcurrentWithIngestEvent_IngestWaitsAndCreatesZeroDeliveries()
+    {
+        var patchLockHeld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowPatch = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var barrierFactory = _fixture.Factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.AddSingleton(new BarrierBeforeEndpointUpdateCommandInterceptor(patchLockHeld, allowPatch));
+                services.AddDbContext<HookRelayDbContext>((sp, options) =>
+                {
+                    options.AddInterceptors(sp.GetRequiredService<BarrierBeforeEndpointUpdateCommandInterceptor>());
+                });
+            });
+        });
+
+        using var patchClient = barrierFactory.CreateClient();
+        using var ingestClient = barrierFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(patchClient, "Reverse Patch Race Tenant");
+        patchClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+        ingestClient.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        var endpoint = await CreateEndpointAsync(patchClient, "https://example.com/hooks/reverse-patch", ["order.*"], enabled: true);
+
+        // Start PATCH first; it acquires FOR UPDATE and pauses before UPDATE endpoints.
+        var patchTask = patchClient.PatchAsJsonAsync(
+            new Uri($"/v1/endpoints/{endpoint.Id}", UriKind.Relative),
+            new { enabled = false });
+        await patchLockHeld.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var ingestTask = ingestClient.PostAsync(
+            new Uri("/v1/events", UriKind.Relative),
+            new StringContent(
+                """{"eventType":"order.created","payload":{"reversePatch":true}}""",
+                Encoding.UTF8,
+                "application/json"));
+
+        try
+        {
+            await Task.Delay(150);
+            ingestTask.IsCompleted.ShouldBeFalse();
+        }
+        finally
+        {
+            allowPatch.SetResult();
+        }
+
+        using var patchResp = await patchTask.WaitAsync(TimeSpan.FromSeconds(10));
+        using var ingestResp = await ingestTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        patchResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+        ingestResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+
+        var ingested = (await ingestResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+        ingested.Deliveries.ShouldBe(0);
+
+        await using var connection = new NpgsqlConnection(_fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var countCmd = new NpgsqlCommand(
+            "SELECT COUNT(*) FROM deliveries WHERE endpoint_id = @endpointId;",
+            connection);
+        countCmd.Parameters.AddWithValue("endpointId", endpoint.Id);
+        ((long)(await countCmd.ExecuteScalarAsync())!).ShouldBe(0L);
+
+        await using var statusCmd = new NpgsqlCommand(
+            "SELECT status FROM endpoints WHERE id = @endpointId;",
+            connection);
+        statusCmd.Parameters.AddWithValue("endpointId", endpoint.Id);
+        ((string)(await statusCmd.ExecuteScalarAsync())!).ShouldBe("disabled");
     }
 
     [Theory]
@@ -771,6 +1136,34 @@ public sealed class EventEndpointsTests : IAsyncLifetime
             }
 
             return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class BarrierBeforeEndpointUpdateCommandInterceptor : DbCommandInterceptor
+    {
+        private readonly TaskCompletionSource _entered;
+        private readonly TaskCompletionSource _release;
+
+        public BarrierBeforeEndpointUpdateCommandInterceptor(TaskCompletionSource entered, TaskCompletionSource release)
+        {
+            _entered = entered;
+            _release = release;
+        }
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.Transaction is not null
+                && command.CommandText.Contains("UPDATE endpoints", StringComparison.OrdinalIgnoreCase))
+            {
+                _entered.TrySetResult();
+                await _release.Task.WaitAsync(cancellationToken);
+            }
+
+            return await base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
         }
     }
 }

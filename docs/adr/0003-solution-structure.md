@@ -11,6 +11,8 @@
 
 Пять проектов в `src/`: `Verification` (подпись, без зависимостей), `Core` (домен и чистая логика), `Infrastructure` (EF Core, SQL, HTTP, Data Protection), `Api` и `Worker` (хосты). Зависимости строго однонаправленные: `Verification ← Core ← Infrastructure ← Api/Worker`. `DbContext` используется напрямую в сервисах приложения: поверх EF Core не строится слой репозиториев. Абстракция вводится только если есть вторая реализация или она нужна для теста (`IHostResolver`, `TimeProvider`).
 
+На этапе 5 для поддержки опциональных HTTP health-эндпоинтов в `HookRelay.Worker` без изменения границ проектов и без перевода его в `Microsoft.NET.Sdk.Web` подключён `<FrameworkReference Include="Microsoft.AspNetCore.App" />` с внутренним `WorkerHealthServer` (подробности — [ADR-0005](0005-worker-health-endpoint.md)).
+
 Api и Worker — отдельные процессы, чтобы масштабировать приём и доставку независимо и показать работу нескольких воркеров.
 
 ## Рассмотренные альтернативы

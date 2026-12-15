@@ -69,7 +69,7 @@ public sealed partial class DeliveryReplayService
 
         await using var transaction = await _dbContext.Database.BeginTransactionAsync(cancellationToken);
 
-        // Lock endpoints -> deliveries FOR SHARE so concurrent DELETE/PATCH or RetentionCleanupService cannot race.
+        // Lock endpoints FOR KEY SHARE and deliveries FOR SHARE so concurrent DELETE/PATCH (FOR UPDATE) or Retention cannot race.
         var endpoint = await _dbContext.Endpoints
             .FromSqlInterpolated(
                 $"""
@@ -77,7 +77,7 @@ public sealed partial class DeliveryReplayService
                 FROM endpoints
                 WHERE id = {endpointId.Value}
                   AND tenant_id = {tenantId}
-                FOR SHARE
+                FOR KEY SHARE
                 """)
             .AsNoTracking()
             .Select(e => new { e.Id, e.Status, e.DeletedAt })
@@ -180,7 +180,7 @@ public sealed partial class DeliveryReplayService
                 FROM endpoints
                 WHERE id = {endpointId}
                   AND tenant_id = {tenantId}
-                FOR SHARE
+                FOR KEY SHARE
                 """)
             .AsNoTracking()
             .Select(e => new { e.Id, e.Status, e.DeletedAt })

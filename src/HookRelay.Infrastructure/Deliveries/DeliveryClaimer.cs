@@ -91,7 +91,7 @@ public sealed partial class DeliveryClaimer
               )
             ORDER BY e.circuit_open_until
             LIMIT @max_probes
-            FOR UPDATE OF e SKIP LOCKED
+            FOR NO KEY UPDATE OF e SKIP LOCKED
         ),
         picked_probes AS (
             SELECT picked.id, picked.endpoint_id, picked.previous_status

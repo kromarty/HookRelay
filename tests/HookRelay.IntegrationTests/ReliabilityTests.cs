@@ -218,6 +218,7 @@ public sealed class ReliabilityTests : IAsyncLifetime
     {
         var firstRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var allowFirstToFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probeRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var requestCounter = 0;
 
         var (receiverApp, baseUri) = await StartMultiRouteReceiverAsync(app =>
@@ -234,6 +235,7 @@ public sealed class ReliabilityTests : IAsyncLifetime
                 }
 
                 // Second test scenario uses a hanging request to exercise drain timeout release.
+                probeRequestStarted.TrySetResult();
                 await Task.Delay(TimeSpan.FromSeconds(10), ctx.RequestAborted);
                 ctx.Response.StatusCode = StatusCodes.Status200OK;
             });
@@ -331,14 +333,7 @@ public sealed class ReliabilityTests : IAsyncLifetime
         });
 
         await worker2.StartAsync();
-
-        await WaitUntilAsync(async () =>
-        {
-            await using var scope = apiFactory.Services.CreateAsyncScope();
-            var db = scope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
-            var d = await db.Deliveries.AsNoTracking().SingleAsync(x => x.EventId == ev3.EventId);
-            return d.Status == DeliveryStatus.InFlight;
-        }, TimeSpan.FromSeconds(10), "Probe delivery was not claimed.");
+        await probeRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         var beforeStop = DateTimeOffset.UtcNow;
         await worker2.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));

@@ -5,8 +5,8 @@
 ## Текущее состояние
 
 - Текущий этап: **5. Наблюдаемость и эксплуатация — завершён**; следующий: **6. Производительность и документация**
-- Последнее обновление: 2026-12-14
-- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release` — 306 unit + 198 integration пройдены (504/504, 0 пропущено); `dotnet list package --vulnerable --include-transitive` — 0/8 проектов с уязвимостями
+- Последнее обновление: 2026-12-15
+- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release --no-build` — 306 unit + 198 integration пройдены (504/504, 0 пропущено); 5/5 прогонов `GracefulShutdown_DrainsInFlightAndReleasesUnstartedAndTimedOutLeases` пройдены; `dotnet list package --vulnerable --include-transitive` — 0/8 проектов с уязвимостями
 
 ## Статус этапов
 
@@ -22,6 +22,14 @@
 | 7. Расширения | не начат | | |
 
 ## Журнал сеансов (новые записи сверху)
+
+### 2026-12-15 — Устранение гонки синхронизации в `GracefulShutdown_DrainsInFlightAndReleasesUnstartedAndTimedOutLeases`
+- Сделано:
+  - `tests/HookRelay.IntegrationTests/ReliabilityTests.cs`: в части 2 теста `GracefulShutdown_DrainsInFlightAndReleasesUnstartedAndTimedOutLeases` ожидание статуса `DeliveryStatus.InFlight` в PostgreSQL перед `worker2.StopAsync(...)` заменено на `TaskCompletionSource probeRequestStarted`, сигнализируемый в обработчике `POST /hook` при фактическом начале HTTP-запроса (исключён флейк, возникавший на CI при остановке воркера между `COMMIT` в `ClaimProbesAsync` и запуском `WebhookSender.SendAsync`);
+  - все проверки теста сохранены без изменений.
+- Пакеты: новых пакетов не добавлялось.
+- Следующий шаг: локальный коммит фикса и переход к этапу 6 («Производительность и документация»).
+- Как проверить: `dotnet build -c Release` (0 предупреждений), 5 прогонов `GracefulShutdown_DrainsInFlightAndReleasesUnstartedAndTimedOutLeases` подряд (5/5 зелёные), `dotnet test -c Release --no-build` (306 unit + 198 integration = 504/504 зелёные).
 
 ### 2026-12-14 — Приёмка и завершение этапа 5
 - Сделано:
@@ -250,4 +258,4 @@
 
 ## Техдолг и известные проблемы
 
-- На одном из прогонов наблюдалось однократное нестабильное падение существующего теста этапа 4 `ReliabilityTests.GracefulShutdown_DrainsInFlightAndReleasesUnstartedAndTimedOutLeases` (часть 2 ждёт `DeliveryStatus.InFlight` в БД вместо прихода HTTP-запроса на получатель перед `worker2.StopAsync()`; при отдельном и финальном полном прогонах тест прошёл без изменений).
+- —

@@ -6,7 +6,7 @@
 
 - Текущий этап: **6. Производительность и документация — завершён (пробелы аудита §10 закрыты)**; следующий: **7. Расширения (опционально)**
 - Последнее обновление: 2026-12-16
-- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release` — 313 unit + 216 integration пройдены (529/529, 0 пропущено); `dotnet list package --vulnerable --include-transitive` — 0/8 проектов с уязвимостями; CI этапа 6 (`61797c0`) зелёный ([run #49658152935](https://github.com/kromarty/HookRelay/actions/runs/49658152935)) — актуальное рабочее дерево ожидает коммита/push и нового прогона CI
+- Сборка и тесты: `dotnet build -c Release` — 0 предупреждений, 0 ошибок; `dotnet test -c Release` — 317 unit + 224 integration пройдены (541/541, 0 пропущено); `dotnet list package --vulnerable --include-transitive` — 0/8 проектов с уязвимостями; CI этапа 6 (`61797c0`) зелёный ([run #49658152935](https://github.com/kromarty/HookRelay/actions/runs/49658152935)) — актуальное рабочее дерево ожидает коммита/push и нового прогона CI
 
 ## Статус этапов
 
@@ -22,6 +22,18 @@
 | 7. Расширения | не начат | | |
 
 ## Журнал сеансов (новые записи сверху)
+
+### 2026-12-16 — Запись успешных доставок без блокировки endpoint'а
+- Сделано:
+  - [DeliveryResultWriter.cs](../src/HookRelay.Infrastructure/Deliveries/DeliveryResultWriter.cs): успех на здоровом endpoint'е пишется одним SQL-запросом без `FOR NO KEY UPDATE`; ошибки, пробы и успех после ошибок — прежним путём.
+  - 8 тестов на гонки: [DeliveryResultWriterConcurrencyTests.cs](../tests/HookRelay.IntegrationTests/DeliveryResultWriterConcurrencyTests.cs).
+  - Замеры дренажа (медианы): 1 endpoint — `308 → 432 del/s` при `maxConcurrency = 8` и `301 → 1187` при `32`; 8 endpoint'ов — `1054 → 1359` ([PERFORMANCE.md](PERFORMANCE.md), раздел 6).
+  - Постоянный поток через API (`e2e`, 60 с, 21 прогон): `750/с` стабильно (3/3); `1000/с` на 8 endpoint'ах — 4/6, на одном с `maxConcurrency = 32` — 3/6. Просадки совпадают с замедлением `fsync` WAL (`1.2–1.5 → 2.3–3.4 мс`).
+  - Закрыты пробелы тестов по `FR-F2` и `FR-D5`: в [DeliveryEndpointsTests.cs](../tests/HookRelay.IntegrationTests/DeliveryEndpointsTests.cs) добавлена проверка `CreatedAt`, `CompletedAt`, а также `StartedAt`, `DurationMs` и `Error` у каждой попытки ответа `GET /v1/deliveries/{id}`; в [WebhookSenderTests.cs](../tests/HookRelay.UnitTests/WebhookSenderTests.cs) с `FakeTimeProvider` проверен расчёт `DurationMs` для исходов `Success` (задержка запроса + чтения тела с округлением), `HttpError`, `Timeout`, `Network`, `Blocked` и `InternalError` (`541/541` тестов, 0 предупреждений).
+- Решения: [ADR-0006](adr/0006-lock-free-success-write.md); в `AGENTS.md` raw SQL разрешён и для этого запроса. Новых пакетов нет.
+- Не установлено: почему диск стенда временами замедляется.
+- Следующий шаг: решить, нужен ли `synchronous_commit = off` только для записи успешных результатов (отдельный ADR): сбой БД тогда может привести к повторной доставке.
+- Как проверить: `dotnet build -c Release`, `dotnet test -c Release`.
 
 ### 2026-12-16 — Исправление замечаний повторного аудита (`R1–R7` + дефекты кода/тестов)
 - Сделано:

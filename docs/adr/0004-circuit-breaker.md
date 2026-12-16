@@ -48,6 +48,8 @@ $$\text{cooldown}(k) = \min\bigl(\text{MaxCooldownSeconds},\; \text{CooldownSeco
 
 При `MaxTripsBeforeDisable = 1` circuit открывается 1 раз (`300 с`) и переходит в `disabled` после провала пробы №1. Сдвиг `2^(k - 1)` защищён от целочисленного переполнения.
 
+> Уточнение: успех на `active` endpoint'е с исходным состоянием circuit breaker записывается без блокировки `endpoints`, см. [ADR-0006](0006-lock-free-success-write.md). Описанное ниже относится к остальным результатам.
+
 Правила переходов при записи результата попытки в `DeliveryResultWriter` (в одной транзакции, с блокировкой строки `endpoints` `FOR NO KEY UPDATE` до `deliveries` для исключения `40P01`; приём/ping/replay берут `FOR KEY SHARE`, `ProbeClaimSql` — `FOR NO KEY UPDATE`, а `PATCH`/`DELETE` — явный `FOR UPDATE`, поэтому ни запись результатов, ни захват пробы не блокируются параллельным приёмом событий):
 - **Определение активной half-open пробы (fencing-токен пробы):** в `ProbeClaimSql` поля `endpoints.probe_locked_until` и `deliveries.locked_until` получают одно и то же транзакционное значение `now() + make_interval(secs => @lease_seconds)`, которое возвращается в `ClaimedDelivery.ProbeLockedUntil` (`NULL` для обычных доставок). Попытка считается активной half-open пробой **только если одновременно** `delivery.ProbeLockedUntil != null`, в заблокированной строке БД `status = 'circuit_open'` и `endpoints.probe_locked_until == delivery.ProbeLockedUntil`. Это защищает и от устаревшей пробы после ручного `PATCH { "enabled": true }`, и от просроченной пробы, которую другой воркер уже заменил новой пробой на другой доставке.
 - **Ответ `2xx`:**

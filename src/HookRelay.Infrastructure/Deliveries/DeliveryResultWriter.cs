@@ -6,6 +6,8 @@ using HookRelay.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace HookRelay.Infrastructure.Deliveries;
 
@@ -17,6 +19,40 @@ public enum DeliveryWriteStatus
 
 public sealed partial class DeliveryResultWriter
 {
+    // A success on a pristine active endpoint leaves the circuit state unchanged, so the endpoint row needs no lock.
+    // The endpoint predicate must match exactly the state CircuitBreakerPolicy would write for that success.
+    // 0 affected rows means "not eligible or lease lost"; the locked path then decides which.
+    public const string RecordSuccessWithoutEndpointLockSql = """
+        WITH recorded AS (
+            UPDATE deliveries d
+            SET status           = 'succeeded',
+                completed_at     = @now,
+                next_attempt_at  = NULL,
+                locked_by        = NULL,
+                locked_until     = NULL,
+                last_status_code = @status_code,
+                last_error       = NULL
+            FROM endpoints e
+            WHERE d.id = @delivery_id
+              AND d.locked_by = @worker_id
+              AND d.status = 'in_flight'
+              AND d.attempt_count = @attempt_count
+              AND e.id = d.endpoint_id
+              AND e.deleted_at IS NULL
+              AND e.status = 'active'
+              AND e.consecutive_failures = 0
+              AND e.circuit_trips = 0
+              AND e.circuit_open_until IS NULL
+              AND e.probe_locked_until IS NULL
+              AND e.disabled_reason IS NULL
+            RETURNING d.id
+        )
+        INSERT INTO delivery_attempts
+            (id, delivery_id, attempt_no, started_at, duration_ms, status_code, error, response_snippet)
+        SELECT @attempt_id, recorded.id, @attempt_count, @started_at, @duration_ms, @status_code, @error, @response_snippet
+        FROM recorded;
+        """;
+
     private readonly HookRelayDbContext _dbContext;
     private readonly BackoffCalculator _backoffCalculator;
     private readonly IOptions<DeliveryOptions> _deliveryOptions;
@@ -61,6 +97,13 @@ public sealed partial class DeliveryResultWriter
         var circuitOptions = _circuitOptions.Value;
         var now = _timeProvider.GetUtcNow();
         var isSuccess = attemptResult.Outcome == DeliveryOutcomeKind.Success;
+
+        if (isSuccess
+            && delivery.ProbeLockedUntil is null
+            && await TryRecordSuccessWithoutEndpointLockAsync(delivery, workerId, attemptResult, now, cancellationToken))
+        {
+            return DeliveryWriteStatus.Recorded;
+        }
 
         DeliveryStatus nextStatus;
         DateTimeOffset? completedAt;
@@ -246,6 +289,55 @@ public sealed partial class DeliveryResultWriter
         }
 
         return DeliveryWriteStatus.Recorded;
+    }
+
+    private async Task<bool> TryRecordSuccessWithoutEndpointLockAsync(
+        ClaimedDelivery delivery,
+        string workerId,
+        DeliveryAttemptResult attemptResult,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await _dbContext.Database.OpenConnectionAsync(cancellationToken);
+        try
+        {
+            var connection = (NpgsqlConnection)_dbContext.Database.GetDbConnection();
+
+            // A single statement is its own transaction: the delivery update and the attempt insert commit atomically.
+            await using var command = new NpgsqlCommand(RecordSuccessWithoutEndpointLockSql, connection);
+            var parameters = command.Parameters;
+            parameters.Add(new NpgsqlParameter("now", NpgsqlDbType.TimestampTz) { Value = now.ToUniversalTime() });
+            parameters.Add(new NpgsqlParameter("delivery_id", NpgsqlDbType.Uuid) { Value = delivery.DeliveryId });
+            parameters.Add(new NpgsqlParameter("worker_id", NpgsqlDbType.Text) { Value = workerId });
+            parameters.Add(new NpgsqlParameter("attempt_count", NpgsqlDbType.Integer) { Value = delivery.AttemptCount });
+            parameters.Add(new NpgsqlParameter("attempt_id", NpgsqlDbType.Uuid)
+            {
+                Value = Guid.CreateVersion7(attemptResult.StartedAt)
+            });
+            parameters.Add(new NpgsqlParameter("started_at", NpgsqlDbType.TimestampTz)
+            {
+                Value = attemptResult.StartedAt.ToUniversalTime()
+            });
+            parameters.Add(new NpgsqlParameter("duration_ms", NpgsqlDbType.Integer) { Value = attemptResult.DurationMs });
+            parameters.Add(new NpgsqlParameter("status_code", NpgsqlDbType.Integer)
+            {
+                Value = (object?)attemptResult.StatusCode ?? DBNull.Value
+            });
+            parameters.Add(new NpgsqlParameter("error", NpgsqlDbType.Text)
+            {
+                Value = (object?)WebhookSender.TruncateError(attemptResult.Error) ?? DBNull.Value
+            });
+            parameters.Add(new NpgsqlParameter("response_snippet", NpgsqlDbType.Text)
+            {
+                Value = (object?)attemptResult.ResponseSnippet ?? DBNull.Value
+            });
+
+            return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+        }
+        finally
+        {
+            await _dbContext.Database.CloseConnectionAsync();
+        }
     }
 
     [LoggerMessage(

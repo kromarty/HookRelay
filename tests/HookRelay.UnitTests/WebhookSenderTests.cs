@@ -312,6 +312,7 @@ public sealed class WebhookSenderTests
         result.Outcome.ShouldBe(DeliveryOutcomeKind.Timeout);
         result.StatusCode.ShouldBeNull();
         result.Error.ShouldBe("Request timed out.");
+        result.DurationMs.ShouldBe(11_000);
     }
 
     [Fact]
@@ -357,6 +358,7 @@ public sealed class WebhookSenderTests
         result.Outcome.ShouldBe(DeliveryOutcomeKind.InternalError);
         result.StatusCode.ShouldBeNull();
         result.Error.ShouldBe("Failed to decrypt endpoint signing secret.");
+        result.DurationMs.ShouldBe(0);
     }
 
     private sealed class ThrowingReadStream(Func<Exception> exceptionFactory) : Stream
@@ -459,6 +461,7 @@ public sealed class WebhookSenderTests
         result.Outcome.ShouldBe(DeliveryOutcomeKind.Timeout);
         result.StatusCode.ShouldBeNull();
         result.Error.ShouldBe("Request timed out.");
+        result.DurationMs.ShouldBe(11_000);
     }
 
     [Fact]
@@ -607,5 +610,137 @@ public sealed class WebhookSenderTests
         recorded.ShouldNotBeNull();
         recorded.Status.ShouldBe(System.Diagnostics.ActivityStatusCode.Error);
         recorded.GetTagItem("hookrelay.delivery.outcome").ShouldBe("cancelled");
+    }
+
+    private sealed class AdvancingReadStream(
+        FakeTimeProvider timeProvider,
+        TimeSpan readDelay,
+        byte[] payload) : Stream
+    {
+        private int _offset;
+        private bool _delayed;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => payload.Length;
+
+        public override long Position
+        {
+            get => _offset;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            ReadCore(buffer.AsSpan(offset, count));
+
+        public override ValueTask<int> ReadAsync(
+            Memory<byte> buffer,
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(ReadCore(buffer.Span));
+
+        private int ReadCore(Span<byte> destination)
+        {
+            if (!_delayed)
+            {
+                _delayed = true;
+                timeProvider.Advance(readDelay);
+            }
+
+            var remaining = payload.Length - _offset;
+            if (remaining <= 0)
+            {
+                return 0;
+            }
+
+            var toCopy = Math.Min(destination.Length, remaining);
+            payload.AsSpan(_offset, toCopy).CopyTo(destination);
+            _offset += toCopy;
+            return toCopy;
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task SendAsync_ElapsedTimeDuringRequestAndBodyRead_RecordsRoundedDurationMs()
+    {
+        var now = new DateTimeOffset(2026, 12, 7, 12, 5, 0, TimeSpan.Zero);
+        var timeProvider = new FakeTimeProvider(now);
+        var handler = new RecordingHandler((_, _) =>
+        {
+            timeProvider.Advance(TimeSpan.FromMilliseconds(125));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new AdvancingReadStream(
+                    timeProvider,
+                    TimeSpan.FromMilliseconds(75.6),
+                    Encoding.UTF8.GetBytes("ok")))
+            });
+        });
+
+        var sender = new WebhookSender(
+            new StubHttpClientFactory(handler),
+            Options.Create(new DeliveryOptions()),
+            timeProvider,
+            NullLogger<WebhookSender>.Instance);
+
+        var result = await sender.SendAsync(CreateClaimedDelivery());
+
+        result.Outcome.ShouldBe(DeliveryOutcomeKind.Success);
+        result.StartedAt.ShouldBe(now);
+        result.DurationMs.ShouldBe(201);
+        result.ResponseSnippet.ShouldBe("ok");
+    }
+
+    [Theory]
+    [InlineData("http_error", 340)]
+    [InlineData("network", 85)]
+    [InlineData("blocked", 15)]
+    public async Task SendAsync_FailureOutcomes_RecordElapsedDurationMs(string scenario, int elapsedMs)
+    {
+        var timeProvider = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 12, 5, 0, TimeSpan.Zero));
+        var handler = new RecordingHandler((_, _) =>
+        {
+            timeProvider.Advance(TimeSpan.FromMilliseconds(elapsedMs));
+
+            return scenario switch
+            {
+                "http_error" => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)),
+                "network" => throw new HttpRequestException("Connection refused"),
+                "blocked" => throw new HttpRequestException(
+                    "Blocked",
+                    new SsrfBlockedException("Blocked by SSRF")),
+                _ => throw new InvalidOperationException($"Unknown scenario {scenario}")
+            };
+        });
+
+        var sender = new WebhookSender(
+            new StubHttpClientFactory(handler),
+            Options.Create(new DeliveryOptions()),
+            timeProvider,
+            NullLogger<WebhookSender>.Instance);
+
+        var result = await sender.SendAsync(CreateClaimedDelivery());
+
+        var expectedOutcome = scenario switch
+        {
+            "http_error" => DeliveryOutcomeKind.HttpError,
+            "network" => DeliveryOutcomeKind.Network,
+            "blocked" => DeliveryOutcomeKind.Blocked,
+            _ => throw new InvalidOperationException($"Unknown scenario {scenario}")
+        };
+
+        result.Outcome.ShouldBe(expectedOutcome);
+        result.DurationMs.ShouldBe(elapsedMs);
     }
 }

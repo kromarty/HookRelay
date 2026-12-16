@@ -114,7 +114,7 @@ In Development, the API listens on `http://localhost:5281` by default, interacti
 | **Leases & fencing** | DB-clock `locked_until` (`LeaseSeconds = 60` > `RequestTimeoutSeconds = 10`) plus conditional updates checking `locked_by` and `attempt_count`. | Leases are not heartbeated/renewed mid-flight; HTTP attempts must finish well within `LeaseSeconds`. |
 | **Concurrency limits** | Per-endpoint `maxConcurrency` enforced atomically at claim time (`LATERAL`) and in-memory (`EndpointConcurrencyLimiter`, [ADR-0004](docs/adr/0004-circuit-breaker.md)). | Enforced **per worker process** rather than globally; peak concurrency across $W$ workers can reach $W \times \text{maxConcurrency}$. |
 | **Queue storage** | Single PostgreSQL database handles ingestion, outbox, scheduling, circuit state, and delivery history. | Suited for hundreds to low-thousands of deliveries/sec, not tens of thousands/sec without queue offloading and table partitioning. |
-| **Single hot endpoint ceiling** | `DeliveryResultWriter` locks the endpoint row with `FOR NO KEY UPDATE` and commits once per attempt to keep circuit breaker transitions consistent. | A single hot endpoint serializes result writes on its row + disk `fsync` (`29–286 del/s` during `500 RPS` ingest, `123–316 del/s` full-run avg, `first_attempt p99 = 17–92 s` on WSL2). Spreading traffic across endpoints scales cleanly (`322–501 del/s` in `e2e`). |
+| **Single hot endpoint ceiling** | Successes on a healthy endpoint are recorded without locking its row ([ADR-0006](docs/adr/0006-lock-free-success-write.md)); failures and probes still take `FOR NO KEY UPDATE` to keep circuit breaker transitions consistent. | Throughput of one endpoint is bounded by its `maxConcurrency`: backlog drain with a `0 ms` receiver reaches ~`432 del/s` at `8` and ~`1187 del/s` at `32` (one tuned worker, median of 6 runs). Failures of one endpoint are still written one at a time. |
 
 ## Performance
 
@@ -188,6 +188,7 @@ Detailed documentation lives in [`docs/`](docs/) (written in Russian):
 | [ADR-0003](docs/adr/0003-solution-structure.md) | Pragmatic layered solution structure without redundant repository abstractions |
 | [ADR-0004](docs/adr/0004-circuit-breaker.md) | DB-backed circuit breaker, half-open probe fencing, and local endpoint concurrency limits |
 | [ADR-0005](docs/adr/0005-worker-health-endpoint.md) | Optional HTTP `/health/live` & `/health/ready` endpoint inside `HookRelay.Worker` |
+| [ADR-0006](docs/adr/0006-lock-free-success-write.md) | Recording successful deliveries without locking the endpoint row |
 | [TZ.md](docs/TZ.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [API.md](docs/API.md) · [PERFORMANCE.md](docs/PERFORMANCE.md) | Requirements, system design, HTTP contract, and load-test report |
 
 ## What's Next

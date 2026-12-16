@@ -241,12 +241,20 @@ public sealed class DeliveryEndpointsTests : IAsyncLifetime
         details.Status.ShouldBe("succeeded");
         details.AttemptCount.ShouldBe(2);
         details.LastStatusCode.ShouldBe(200);
+        details.CreatedAt.ShouldBe(t0);
+        details.CompletedAt.ShouldBe(t0.AddSeconds(6));
         details.Attempts.Count.ShouldBe(2);
         details.Attempts[0].AttemptNo.ShouldBe(1);
+        details.Attempts[0].StartedAt.ShouldBe(t0);
+        details.Attempts[0].DurationMs.ShouldBe(310);
         details.Attempts[0].StatusCode.ShouldBe(503);
+        details.Attempts[0].Error.ShouldBeNull();
         details.Attempts[0].ResponseSnippet.ShouldBe("Service Unavailable");
         details.Attempts[1].AttemptNo.ShouldBe(2);
+        details.Attempts[1].StartedAt.ShouldBe(t0.AddSeconds(5));
+        details.Attempts[1].DurationMs.ShouldBe(42);
         details.Attempts[1].StatusCode.ShouldBe(200);
+        details.Attempts[1].Error.ShouldBeNull();
         details.Attempts[1].ResponseSnippet.ShouldBe("ok");
     }
 

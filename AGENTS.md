@@ -55,7 +55,7 @@ dotnet ef migrations add <Name> --project src/HookRelay.Infrastructure --startup
 - Logging: `ILogger` message templates, no string interpolation. Never log API keys, secrets, signatures or payloads at Information level.
 - Comments explain *why*, not *what*. No commented-out code.
 - No catch-all `catch (Exception)` unless the exception is logged and either handled by a clear policy or rethrown.
-- EF Core: no lazy loading, `AsNoTracking()` for reads. Raw SQL only for the claim query and cleanup. SQL is always parameterized.
+- EF Core: no lazy loading, `AsNoTracking()` for reads. Raw SQL only for the claim query, cleanup and the lock-free success write (ADR-0006). SQL is always parameterized.
 - Project dependencies follow `docs/ARCHITECTURE.md` section 2 (`Verification` ← `Core` ← `Infrastructure` ← `Api`/`Worker`). No repositories on top of `DbContext`.
 - Packages: add with `dotnet add package` (versions are centralized in `Directory.Packages.props`). Prefer stable versions. Check the license and record each new package (name, version, license, reason) in `docs/PROGRESS.md`. Do not use libraries that moved to commercial licenses (MediatR, AutoMapper, FluentAssertions 8+, MassTransit 9+).
 - Do not blanket-suppress warnings. If a rule must be relaxed, change its severity in `.editorconfig` with a one-line reason and mention it in `PROGRESS.md`.

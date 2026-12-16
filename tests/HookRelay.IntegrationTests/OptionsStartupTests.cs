@@ -1,5 +1,9 @@
 using System.Diagnostics;
+using HookRelay.Api;
 using HookRelay.Core.Options;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OpenTelemetry.Metrics;
@@ -17,24 +21,50 @@ public sealed class OptionsStartupTests : IClassFixture<ApiFactory>
         _factory = factory;
     }
 
+    private static WebApplication BuildConfiguredApiApp(IDictionary<string, string?> overrides)
+    {
+        var builder = ApiHost.CreateBuilder();
+        builder.WebHost.UseTestServer();
+
+        var config = new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = "Host=127.0.0.1;Port=5432;Database=hookrelay_stub;Username=hookrelay;Password=hookrelay;Timeout=1;Command Timeout=1",
+            ["Database:AutoMigrate"] = "false",
+            ["Admin:ApiKey"] = ApiFactory.DefaultAdminKey
+        };
+
+        foreach (var kvp in overrides)
+        {
+            config[kvp.Key] = kvp.Value;
+        }
+
+        builder.Configuration.AddInMemoryCollection(config);
+        return ApiHost.Build(builder);
+    }
+
     [Theory]
     [InlineData("not-a-valid-url")]
     [InlineData("ftp://localhost:4317")]
-    public void CreateClient_InvalidOtlpEndpoint_FailsHostStartup(string endpoint)
+    public async Task CreateClient_InvalidOtlpEndpoint_FailsHostStartup(string endpoint)
     {
-        using var factory = _factory.WithWebHostBuilder(
-            builder => builder.UseSetting("OpenTelemetry:OtlpEndpoint", endpoint));
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:OtlpEndpoint"] = endpoint
+        });
 
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
     }
 
     [Fact]
-    public void CreateClient_EmptyServiceName_FailsHostStartup()
+    public async Task CreateClient_EmptyServiceName_FailsHostStartup()
     {
-        using var factory = _factory.WithWebHostBuilder(
-            builder => builder.UseSetting("OpenTelemetry:ServiceName", string.Empty));
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:ServiceName"] = string.Empty
+        });
 
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
     }
 
     [Fact]
@@ -73,33 +103,37 @@ public sealed class OptionsStartupTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
-    public void CreateClient_EmptyAdminApiKey_FailsHostStartup()
+    public async Task CreateClient_EmptyAdminApiKey_FailsHostStartup()
     {
-        using var factory = _factory.WithWebHostBuilder(
-            builder => builder.UseSetting("Admin:ApiKey", string.Empty));
-
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
-    }
-
-    [Fact]
-    public void CreateClient_EmptyDatabaseConnectionString_FailsHostStartup()
-    {
-        using var factory = _factory.WithWebHostBuilder(
-            builder => builder.UseSetting("Database:ConnectionString", string.Empty));
-
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
-    }
-
-    [Fact]
-    public void CreateClient_LeaseSecondsNotGreaterThanTimeout_FailsHostStartup()
-    {
-        using var factory = _factory.WithWebHostBuilder(builder =>
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
         {
-            builder.UseSetting("Delivery:RequestTimeoutSeconds", "30");
-            builder.UseSetting("Delivery:LeaseSeconds", "30");
+            ["Admin:ApiKey"] = string.Empty
         });
 
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
+    }
+
+    [Fact]
+    public async Task CreateClient_EmptyDatabaseConnectionString_FailsHostStartup()
+    {
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
+        {
+            ["Database:ConnectionString"] = string.Empty
+        });
+
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
+    }
+
+    [Fact]
+    public async Task CreateClient_LeaseSecondsNotGreaterThanTimeout_FailsHostStartup()
+    {
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
+        {
+            ["Delivery:RequestTimeoutSeconds"] = "30",
+            ["Delivery:LeaseSeconds"] = "30"
+        });
+
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
     }
 
     [Theory]
@@ -107,45 +141,51 @@ public sealed class OptionsStartupTests : IClassFixture<ApiFactory>
     [InlineData("Circuit:CooldownSeconds", "10")]
     [InlineData("Circuit:MaxCooldownSeconds", "60")]
     [InlineData("Circuit:MaxTripsBeforeDisable", "0")]
-    public void CreateClient_InvalidCircuitOptions_FailsHostStartup(string key, string value)
+    public async Task CreateClient_InvalidCircuitOptions_FailsHostStartup(string key, string value)
     {
-        using var factory = _factory.WithWebHostBuilder(
-            builder => builder.UseSetting(key, value));
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
+        {
+            [key] = value
+        });
 
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
     }
 
     [Theory]
     [InlineData("   ")]
     [InlineData("bad\0path")]
-    public void CreateClient_InvalidDataProtectionKeysPath_FailsHostStartup(string keysPath)
+    public async Task CreateClient_InvalidDataProtectionKeysPath_FailsHostStartup(string keysPath)
     {
-        using var factory = _factory.WithWebHostBuilder(
-            builder => builder.UseSetting("DataProtection:KeysPath", keysPath));
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
+        {
+            ["DataProtection:KeysPath"] = keysPath
+        });
 
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
     }
 
     [Theory]
     [InlineData("0")]
     [InlineData("31")]
-    public void CreateClient_InvalidHealthCheckTimeout_FailsHostStartup(string timeoutSeconds)
+    public async Task CreateClient_InvalidHealthCheckTimeout_FailsHostStartup(string timeoutSeconds)
     {
-        using var factory = _factory.WithWebHostBuilder(
-            builder => builder.UseSetting("Database:HealthCheckTimeoutSeconds", timeoutSeconds));
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
+        {
+            ["Database:HealthCheckTimeoutSeconds"] = timeoutSeconds
+        });
 
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
     }
 
     [Fact]
-    public void CreateClient_RequireKeysPathWithoutKeysPath_FailsHostStartup()
+    public async Task CreateClient_RequireKeysPathWithoutKeysPath_FailsHostStartup()
     {
-        using var factory = _factory.WithWebHostBuilder(builder =>
+        await using var app = BuildConfiguredApiApp(new Dictionary<string, string?>
         {
-            builder.UseSetting("DataProtection:RequireKeysPath", "true");
-            builder.UseSetting("DataProtection:KeysPath", string.Empty);
+            ["DataProtection:RequireKeysPath"] = "true",
+            ["DataProtection:KeysPath"] = string.Empty
         });
 
-        Should.Throw<OptionsValidationException>(() => factory.CreateClient());
+        await Should.ThrowAsync<OptionsValidationException>(() => app.StartAsync());
     }
 }

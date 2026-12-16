@@ -223,6 +223,18 @@ public sealed class EventEndpointsTests : IAsyncLifetime
                 "application/json"));
 
         response.StatusCode.ShouldBe(HttpStatusCode.InternalServerError);
+        response.Content.Headers.ContentType?.MediaType.ShouldBe("application/problem+json");
+
+        var rawBody = await response.Content.ReadAsStringAsync();
+        rawBody.ShouldNotContain("Simulated failure", Case.Insensitive);
+        rawBody.ShouldNotContain("InvalidOperationException", Case.Insensitive);
+        rawBody.ShouldNotContain("FailOnDeliverySaveInterceptor", Case.Insensitive);
+
+        using var doc = JsonDocument.Parse(rawBody);
+        doc.RootElement.GetProperty("status").GetInt32().ShouldBe(500);
+        doc.RootElement.GetProperty("title").GetString().ShouldBe("Internal Server Error");
+        doc.RootElement.GetProperty("type").GetString().ShouldBe("https://tools.ietf.org/html/rfc9110#section-15.6.1");
+        doc.RootElement.GetProperty("detail").GetString().ShouldBe("An unexpected error occurred.");
 
         await using var connection = new NpgsqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();

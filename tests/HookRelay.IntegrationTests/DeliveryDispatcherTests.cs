@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using HookRelay.Api.Contracts;
@@ -280,8 +282,10 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
     public async Task Dispatch_FiveHundredTwiceThenTwoHundred_RetriesWithBackoffAndSucceeds()
     {
         var attemptCounter = 0;
-        var (receiverApp, webhookUri) = await StartHttpReceiverAsync(async (ctx, _) =>
+        var capturedAttempts = new ConcurrentQueue<CapturedWebhook>();
+        var (receiverApp, webhookUri) = await StartHttpReceiverAsync(async (ctx, captured) =>
         {
+            capturedAttempts.Enqueue(captured);
             var current = Interlocked.Increment(ref attemptCounter);
             if (current <= 2)
             {
@@ -351,6 +355,29 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
         using var epDetailsResp = await client.GetAsync(new Uri($"/v1/endpoints/{endpoint.Id}", UriKind.Relative));
         var epDetails = (await epDetailsResp.Content.ReadFromJsonAsync<EndpointDetailsResponse>())!;
         epDetails.ConsecutiveFailures.ShouldBe(0);
+
+        var attempts = capturedAttempts.ToArray();
+        attempts.Length.ShouldBe(3);
+        attempts.ShouldAllBe(w => w.DeliveryId == summary.Id.ToString("D"));
+        attempts.ShouldAllBe(w => w.EventId == ingested.EventId.ToString("D"));
+        attempts.ShouldAllBe(w => w.UserAgent == HookRelayHeaders.UserAgent);
+        attempts.Select(w => w.Attempt).ShouldBe(["1", "2", "3"]);
+
+        var timestamps = new long[3];
+        for (var i = 0; i < attempts.Length; i++)
+        {
+            WebhookVerifier.Verify(
+                endpoint.Secret,
+                attempts[i].DeliveryId,
+                attempts[i].Timestamp,
+                attempts[i].RawBody,
+                attempts[i].Signature,
+                TimeSpan.FromMinutes(5)).ShouldBeTrue();
+            long.TryParse(attempts[i].Timestamp, CultureInfo.InvariantCulture, out timestamps[i]).ShouldBeTrue();
+        }
+
+        timestamps[0].ShouldBeLessThanOrEqualTo(timestamps[1]);
+        timestamps[1].ShouldBeLessThanOrEqualTo(timestamps[2]);
     }
 
     [Fact]
@@ -1024,6 +1051,22 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
             new { eventType = "healthy.ok", payload = new { n = 2 } });
         var healthyEvent = (await healthyEvResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
 
+        var recordedActivities = new ConcurrentQueue<Activity>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == HookRelayTelemetry.ActivitySourceName,
+            Sample = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
+            SampleUsingParentId = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                if (activity.OperationName == "deliver")
+                {
+                    recordedActivities.Enqueue(activity);
+                }
+            }
+        };
+        ActivitySource.AddActivityListener(activityListener);
+
         using var workerHost = BuildWorkerHost(
             new Dictionary<string, string?>
             {
@@ -1059,6 +1102,12 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
         }, TimeSpan.FromSeconds(15), "Poisoned delivery did not fail after MaxAttempts or healthy delivery did not succeed.");
 
         await workerHost.StopAsync(CancellationToken.None);
+
+        var internalErrorActivities = recordedActivities
+            .Where(a => Equals(a.GetTagItem("hookrelay.delivery.outcome"), "internal_error"))
+            .ToArray();
+        internalErrorActivities.Length.ShouldBeGreaterThanOrEqualTo(2);
+        internalErrorActivities.ShouldAllBe(a => a.Status == ActivityStatusCode.Error);
 
         using var detailsResp = await client.GetAsync(new Uri($"/v1/deliveries/{poisonSummary!.Id}", UriKind.Relative));
         var details = (await detailsResp.Content.ReadFromJsonAsync<DeliveryDetailsResponse>())!;
@@ -1553,6 +1602,339 @@ public sealed class DeliveryDispatcherTests : IAsyncLifetime
         await workerHost.StopAsync(CancellationToken.None);
 
         Volatile.Read(ref batchClaimCalls).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task UpdateEndpoint_UrlAndEventTypes_RoutesAndDeliversToUpdatedTarget()
+    {
+        var oldHits = new ConcurrentQueue<CapturedWebhook>();
+        var newHits = new ConcurrentQueue<CapturedWebhook>();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+
+        var receiverApp = builder.Build();
+        receiverApp.MapPost("/old", async ctx =>
+        {
+            using var ms = new MemoryStream();
+            await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+            oldHits.Enqueue(new CapturedWebhook(
+                ctx.Request.Headers[HookRelayHeaders.Id].FirstOrDefault(),
+                ctx.Request.Headers[HookRelayHeaders.EventId].FirstOrDefault(),
+                ctx.Request.Headers[HookRelayHeaders.Timestamp].FirstOrDefault(),
+                ctx.Request.Headers[HookRelayHeaders.Attempt].FirstOrDefault(),
+                ctx.Request.Headers[HookRelayHeaders.Signature].FirstOrDefault(),
+                ctx.Request.Headers.UserAgent.ToString(),
+                ctx.Request.Headers["traceparent"].FirstOrDefault(),
+                ms.ToArray(),
+                DateTimeOffset.UtcNow));
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+        });
+        receiverApp.MapPost("/new", async ctx =>
+        {
+            using var ms = new MemoryStream();
+            await ctx.Request.Body.CopyToAsync(ms, ctx.RequestAborted);
+            newHits.Enqueue(new CapturedWebhook(
+                ctx.Request.Headers[HookRelayHeaders.Id].FirstOrDefault(),
+                ctx.Request.Headers[HookRelayHeaders.EventId].FirstOrDefault(),
+                ctx.Request.Headers[HookRelayHeaders.Timestamp].FirstOrDefault(),
+                ctx.Request.Headers[HookRelayHeaders.Attempt].FirstOrDefault(),
+                ctx.Request.Headers[HookRelayHeaders.Signature].FirstOrDefault(),
+                ctx.Request.Headers.UserAgent.ToString(),
+                ctx.Request.Headers["traceparent"].FirstOrDefault(),
+                ms.ToArray(),
+                DateTimeOffset.UtcNow));
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            await ctx.Response.WriteAsync("ok", ctx.RequestAborted);
+        });
+
+        await receiverApp.StartAsync();
+        await using var receiverScope = receiverApp;
+
+        var baseAddress = receiverApp.Services
+            .GetRequiredService<IServer>()
+            .Features
+            .Get<IServerAddressesFeature>()!
+            .Addresses
+            .Single();
+        var oldUri = new Uri(new Uri(baseAddress), "/old");
+        var newUri = new Uri(new Uri(baseAddress), "/new");
+
+        using var apiFactory = CreateLocalDeliveryApiFactory();
+        using var client = apiFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Patch Route Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var createResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(oldUri.ToString(), "Original", ["order.created"], 6, true));
+        createResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+        var created = (await createResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        using var patchRequest = new HttpRequestMessage(HttpMethod.Patch, $"/v1/endpoints/{created.Id}")
+        {
+            Content = new StringContent(
+                $$"""{"url":"{{newUri}}","eventTypes":["invoice.*"]}""",
+                Encoding.UTF8,
+                "application/json")
+        };
+        using var patchResp = await client.SendAsync(patchRequest);
+        patchResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var patched = (await patchResp.Content.ReadFromJsonAsync<EndpointDetailsResponse>())!;
+        patched.Url.ShouldBe(newUri.ToString());
+        patched.EventTypes.ShouldBe(["invoice.*"]);
+        patched.Description.ShouldBe("Original");
+        patched.MaxConcurrency.ShouldBe(6);
+        patched.Status.ShouldBe("active");
+
+        using var getResp = await client.GetAsync(new Uri($"/v1/endpoints/{created.Id}", UriKind.Relative));
+        getResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var fetched = (await getResp.Content.ReadFromJsonAsync<EndpointDetailsResponse>())!;
+        fetched.Url.ShouldBe(newUri.ToString());
+        fetched.EventTypes.ShouldBe(["invoice.*"]);
+        fetched.Description.ShouldBe("Original");
+        fetched.MaxConcurrency.ShouldBe(6);
+
+        using var skippedEvResp = await client.PostAsJsonAsync(
+            "/v1/events",
+            new { eventType = "order.created", payload = new { id = 1 } });
+        skippedEvResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var skippedEv = (await skippedEvResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+        skippedEv.Deliveries.ShouldBe(0);
+
+        using var matchedEvResp = await client.PostAsJsonAsync(
+            "/v1/events",
+            new { eventType = "invoice.paid", payload = new { id = 2 } });
+        matchedEvResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var matchedEv = (await matchedEvResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+        matchedEv.Deliveries.ShouldBe(1);
+
+        using var workerHost = BuildWorkerHost();
+        await workerHost.StartAsync();
+
+        DeliverySummaryResponse? summary = null;
+        await WaitUntilAsync(async () =>
+        {
+            using var resp = await client.GetAsync(new Uri($"/v1/deliveries?eventId={matchedEv.EventId}", UriKind.Relative));
+            var page = await resp.Content.ReadFromJsonAsync<PagedResponse<DeliverySummaryResponse>>();
+            summary = page?.Items.SingleOrDefault();
+            return summary?.Status == "succeeded";
+        }, TimeSpan.FromSeconds(15), "Updated endpoint delivery did not succeed.");
+
+        await workerHost.StopAsync(CancellationToken.None);
+
+        oldHits.Count.ShouldBe(0);
+        newHits.Count.ShouldBe(1);
+        newHits.TryDequeue(out var delivered).ShouldBeTrue();
+        WebhookVerifier.Verify(
+            created.Secret,
+            delivered!.DeliveryId,
+            delivered.Timestamp,
+            delivered.RawBody,
+            delivered.Signature,
+            TimeSpan.FromMinutes(5)).ShouldBeTrue();
+        using var envelope = JsonDocument.Parse(delivered.RawBody);
+        envelope.RootElement.GetProperty("type").GetString().ShouldBe("invoice.paid");
+    }
+
+    [Fact]
+    public async Task Dispatch_UntrustedTlsCertificate_FailsAttemptAndRecordsErrorInDeliveryLog()
+    {
+        using var serverCert = CreateSelfSignedLoopbackCertificate();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.ConfigureKestrel(kestrel =>
+        {
+            kestrel.Listen(IPAddress.Loopback, 0, listenOptions =>
+            {
+                listenOptions.UseHttps(serverCert);
+            });
+        });
+        builder.Logging.ClearProviders();
+
+        var handlerHits = 0;
+        var receiverApp = builder.Build();
+        receiverApp.MapPost("/hook", () =>
+        {
+            Interlocked.Increment(ref handlerHits);
+            return Results.Ok();
+        });
+        await receiverApp.StartAsync();
+        await using var receiverScope = receiverApp;
+
+        var httpsBaseAddress = receiverApp.Services
+            .GetRequiredService<IServer>()
+            .Features
+            .Get<IServerAddressesFeature>()!
+            .Addresses
+            .Single();
+        var httpsWebhookUri = new Uri(new Uri(httpsBaseAddress), "/hook");
+
+        using var apiFactory = _fixture.Factory.WithWebHostBuilder(webBuilder =>
+        {
+            webBuilder.UseSetting("Delivery:AllowHttp", "false");
+            webBuilder.UseSetting("Delivery:AllowPrivateNetworks", "true");
+        });
+        using var client = apiFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Untrusted TLS Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(httpsWebhookUri.ToString(), "Untrusted TLS EP", ["*"], 8, true));
+        epResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        using var evResp = await client.PostAsJsonAsync(
+            "/v1/events",
+            new { eventType = "tls.check", payload = new { ok = true } });
+        evResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var ingested = (await evResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+
+        var workerLogSink = new TestLogSink();
+        using var workerHost = BuildWorkerHost(
+            new Dictionary<string, string?>
+            {
+                ["Delivery:AllowHttp"] = "false",
+                ["Delivery:AllowPrivateNetworks"] = "true",
+                ["Delivery:MaxAttempts"] = "1",
+                ["Delivery:RequestTimeoutSeconds"] = "5"
+            },
+            logSink: workerLogSink);
+        await workerHost.StartAsync();
+
+        DeliverySummaryResponse? summary = null;
+        await WaitUntilAsync(async () =>
+        {
+            using var resp = await client.GetAsync(new Uri($"/v1/deliveries?eventId={ingested.EventId}", UriKind.Relative));
+            var page = await resp.Content.ReadFromJsonAsync<PagedResponse<DeliverySummaryResponse>>();
+            summary = page?.Items.SingleOrDefault();
+            return summary?.Status == "failed";
+        }, TimeSpan.FromSeconds(15), "Untrusted TLS delivery did not reach failed status.");
+
+        await workerHost.StopAsync(CancellationToken.None);
+
+        Volatile.Read(ref handlerHits).ShouldBe(0);
+        workerLogSink.Entries.ShouldContain(e => e.Contains("AuthenticationException", StringComparison.Ordinal));
+
+        using var detailsResp = await client.GetAsync(new Uri($"/v1/deliveries/{summary!.Id}", UriKind.Relative));
+        detailsResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var details = (await detailsResp.Content.ReadFromJsonAsync<DeliveryDetailsResponse>())!;
+
+        details.Status.ShouldBe("failed");
+        details.AttemptCount.ShouldBe(1);
+        details.LastStatusCode.ShouldBeNull();
+        details.LastError.ShouldNotBeNullOrWhiteSpace();
+        details.Attempts.Count.ShouldBe(1);
+        details.Attempts[0].StatusCode.ShouldBeNull();
+        details.Attempts[0].Error.ShouldNotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public async Task Dispatch_RetryAcrossSecondBoundary_UpdatesTimestampAndRecomputesValidSignature()
+    {
+        var attemptCounter = 0;
+        var capturedAttempts = new ConcurrentQueue<CapturedWebhook>();
+        var (receiverApp, webhookUri) = await StartHttpReceiverAsync(async (ctx, captured) =>
+        {
+            capturedAttempts.Enqueue(captured);
+            if (Interlocked.Increment(ref attemptCounter) == 1)
+            {
+                ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                await ctx.Response.WriteAsync("retry-me", ctx.RequestAborted);
+                return;
+            }
+
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            await ctx.Response.WriteAsync("ok", ctx.RequestAborted);
+        });
+
+        await using var receiverScope = receiverApp;
+        using var apiFactory = CreateLocalDeliveryApiFactory();
+        using var client = apiFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Timestamp Rotation Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(webhookUri.ToString(), "Timestamp EP", ["*"], 8, true));
+        epResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+        var endpoint = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
+
+        using var evResp = await client.PostAsJsonAsync(
+            "/v1/events",
+            new { eventType = "order.timestamp", payload = new { seq = 1 } });
+        evResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var ingested = (await evResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+
+        using var workerHost = BuildWorkerHost(new Dictionary<string, string?>
+        {
+            ["Delivery:BackoffBaseSeconds"] = "1.1",
+            ["Delivery:BackoffFactor"] = "1.0",
+            ["Delivery:BackoffCapSeconds"] = "10.0",
+            ["Delivery:BackoffJitter"] = "0.0",
+            ["Delivery:MaxAttempts"] = "3"
+        });
+        await workerHost.StartAsync();
+
+        DeliverySummaryResponse? summary = null;
+        await WaitUntilAsync(async () =>
+        {
+            using var resp = await client.GetAsync(new Uri($"/v1/deliveries?eventId={ingested.EventId}", UriKind.Relative));
+            var page = await resp.Content.ReadFromJsonAsync<PagedResponse<DeliverySummaryResponse>>();
+            summary = page?.Items.SingleOrDefault();
+            return summary?.Status == "succeeded";
+        }, TimeSpan.FromSeconds(15), "Delivery did not succeed across second boundary.");
+
+        await workerHost.StopAsync(CancellationToken.None);
+
+        var attempts = capturedAttempts.ToArray();
+        attempts.Length.ShouldBe(2);
+        attempts[0].DeliveryId.ShouldBe(summary!.Id.ToString("D"));
+        attempts[1].DeliveryId.ShouldBe(summary.Id.ToString("D"));
+        attempts.Select(w => w.Attempt).ShouldBe(["1", "2"]);
+
+        long.TryParse(attempts[0].Timestamp, CultureInfo.InvariantCulture, out var ts1).ShouldBeTrue();
+        long.TryParse(attempts[1].Timestamp, CultureInfo.InvariantCulture, out var ts2).ShouldBeTrue();
+        ts2.ShouldBeGreaterThan(ts1);
+        attempts[1].Signature.ShouldNotBe(attempts[0].Signature);
+
+        WebhookVerifier.Verify(
+            endpoint.Secret,
+            attempts[0].DeliveryId,
+            attempts[0].Timestamp,
+            attempts[0].RawBody,
+            attempts[0].Signature,
+            TimeSpan.FromMinutes(5)).ShouldBeTrue();
+        WebhookVerifier.Verify(
+            endpoint.Secret,
+            attempts[1].DeliveryId,
+            attempts[1].Timestamp,
+            attempts[1].RawBody,
+            attempts[1].Signature,
+            TimeSpan.FromMinutes(5)).ShouldBeTrue();
+    }
+
+    private static X509Certificate2 CreateSelfSignedLoopbackCertificate()
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest(
+            "CN=localhost",
+            rsa,
+            HashAlgorithmName.SHA256,
+            RSASignaturePadding.Pkcs1);
+
+        var sanBuilder = new SubjectAlternativeNameBuilder();
+        sanBuilder.AddDnsName("localhost");
+        sanBuilder.AddIpAddress(IPAddress.Loopback);
+        request.CertificateExtensions.Add(sanBuilder.Build());
+
+        var now = DateTimeOffset.UtcNow;
+        using var ephemeral = request.CreateSelfSigned(now.AddDays(-1), now.AddDays(7));
+        return X509CertificateLoader.LoadPkcs12(ephemeral.Export(X509ContentType.Pfx), password: null);
     }
 }
 

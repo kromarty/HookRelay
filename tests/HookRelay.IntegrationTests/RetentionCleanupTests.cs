@@ -1,13 +1,22 @@
+using System.Data.Common;
 using HookRelay.Core.Entities;
+using HookRelay.Core.Options;
 using HookRelay.Infrastructure.Persistence;
+using HookRelay.Worker;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
 using Npgsql;
 using NpgsqlTypes;
+using Serilog;
+using Serilog.Events;
 using Shouldly;
 using Xunit.Abstractions;
 
@@ -455,6 +464,241 @@ public sealed class RetentionCleanupTests : IAsyncLifetime
         }
 
         await tx.RollbackAsync();
+    }
+
+    [Fact]
+    public async Task RetentionWorker_TimerTicksAndRecoversFromCycleException_DeletesOldDataOnSubsequentCycle()
+    {
+        var start = new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
+        var oldTime = start.AddDays(-35);
+        var freshTime = start.AddDays(-5);
+
+        Guid oldEventId = Guid.CreateVersion7(oldTime);
+        Guid freshEventId = Guid.CreateVersion7(freshTime);
+        Guid oldDeliveryId = Guid.CreateVersion7(oldTime);
+        Guid freshDeliveryId = Guid.CreateVersion7(freshTime);
+
+        await using (var setupScope = _fixture.Factory.Services.CreateAsyncScope())
+        {
+            var db = setupScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+            var tenant = new Tenant { Id = Guid.CreateVersion7(oldTime), Name = "Worker Retention Tenant", CreatedAt = oldTime };
+            var endpoint = new WebhookEndpoint
+            {
+                Id = Guid.CreateVersion7(oldTime),
+                TenantId = tenant.Id,
+                TargetUri = new Uri("https://example.com/worker-retention"),
+                EventTypes = ["*"],
+                SecretProtected = "protected",
+                Status = EndpointStatus.Active,
+                MaxConcurrency = 8,
+                CreatedAt = oldTime,
+                UpdatedAt = oldTime
+            };
+
+            db.Tenants.Add(tenant);
+            db.Endpoints.Add(endpoint);
+            db.Events.AddRange(
+                new WebhookEvent { Id = oldEventId, TenantId = tenant.Id, EventType = "ret.old", Payload = "{}", CreatedAt = oldTime },
+                new WebhookEvent { Id = freshEventId, TenantId = tenant.Id, EventType = "ret.fresh", Payload = "{}", CreatedAt = freshTime });
+            db.Deliveries.AddRange(
+                new Delivery
+                {
+                    Id = oldDeliveryId,
+                    TenantId = tenant.Id,
+                    EventId = oldEventId,
+                    EndpointId = endpoint.Id,
+                    Status = DeliveryStatus.Succeeded,
+                    AttemptCount = 1,
+                    CreatedAt = oldTime,
+                    CompletedAt = oldTime.AddSeconds(1)
+                },
+                new Delivery
+                {
+                    Id = freshDeliveryId,
+                    TenantId = tenant.Id,
+                    EventId = freshEventId,
+                    EndpointId = endpoint.Id,
+                    Status = DeliveryStatus.Succeeded,
+                    AttemptCount = 1,
+                    CreatedAt = freshTime,
+                    CompletedAt = freshTime.AddSeconds(1)
+                });
+            db.DeliveryAttempts.AddRange(
+                new DeliveryAttempt
+                {
+                    Id = Guid.CreateVersion7(oldTime),
+                    DeliveryId = oldDeliveryId,
+                    AttemptNo = 1,
+                    StartedAt = oldTime,
+                    DurationMs = 15,
+                    StatusCode = 200
+                },
+                new DeliveryAttempt
+                {
+                    Id = Guid.CreateVersion7(freshTime),
+                    DeliveryId = freshDeliveryId,
+                    AttemptNo = 1,
+                    StartedAt = freshTime,
+                    DurationMs = 20,
+                    StatusCode = 200
+                });
+
+            await db.SaveChangesAsync();
+        }
+
+        var fakeTime = new FakeTimeProvider(start);
+        var trackingTime = new TimerTrackingTimeProvider(fakeTime, TimeSpan.FromMinutes(60));
+        var failureInterceptor = new ControlledOpenFailureInterceptor();
+        var logSink = new TestLogSink();
+
+        var builder = WorkerHost.CreateBuilder();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["OpenTelemetry:EnableOtlpExporter"] = "false",
+            ["Database:ConnectionString"] = _fixture.ConnectionString,
+            ["Retention:Days"] = "30",
+            ["Retention:BatchSize"] = "10",
+            ["Retention:IntervalMinutes"] = "60",
+            ["Worker:DatabaseReadyRetrySeconds"] = "1"
+        });
+
+        builder.Services.RemoveAll<TimeProvider>();
+        builder.Services.AddSingleton<TimeProvider>(trackingTime);
+
+        builder.Services.RemoveAll<IHostedService>();
+        builder.Services.AddHostedService<RetentionWorker>();
+
+        builder.Services.AddDbContext<HookRelayDbContext>((_, options) =>
+        {
+            options.AddInterceptors(failureInterceptor);
+        });
+
+        builder.Services.RemoveAll<ILoggerFactory>();
+        builder.Services.RemoveAll<ILoggerProvider>();
+        builder.Services.AddSerilog(
+            (_, loggerConfiguration) => loggerConfiguration
+                .MinimumLevel.Information()
+                .Enrich.FromLogContext()
+                .WriteTo.Sink(logSink),
+            preserveStaticLogger: true);
+
+        using var host = builder.Build();
+        await host.StartAsync();
+
+        try
+        {
+            // Wait until DatabaseSchemaWaiter completes and RetentionWorker creates PeriodicTimer before advancing time or arming failure.
+            await trackingTime.PeriodicTimerCreated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            failureInterceptor.ArmFailures(1);
+            fakeTime.Advance(TimeSpan.FromMinutes(60));
+
+            await failureInterceptor.FailureTriggered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await WaitUntilAsync(
+                () => Task.FromResult(logSink.DetailedEntries.Any(e =>
+                    e.Level == LogEventLevel.Error
+                    && e.Message.Contains("Retention cleanup cycle failed", StringComparison.Ordinal))),
+                TimeSpan.FromSeconds(10),
+                "RetentionWorker did not log the failed retention cleanup cycle.");
+
+            await using (var midScope = _fixture.Factory.Services.CreateAsyncScope())
+            {
+                var db = midScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+                (await db.Deliveries.CountAsync()).ShouldBe(2);
+                (await db.Events.CountAsync()).ShouldBe(2);
+                (await db.DeliveryAttempts.CountAsync()).ShouldBe(2);
+            }
+
+            fakeTime.Advance(TimeSpan.FromMinutes(60));
+
+            await WaitUntilAsync(async () =>
+            {
+                await using var checkScope = _fixture.Factory.Services.CreateAsyncScope();
+                var db = checkScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+                return await db.Deliveries.CountAsync() == 1
+                    && await db.Events.CountAsync() == 1
+                    && await db.DeliveryAttempts.CountAsync() == 1;
+            }, TimeSpan.FromSeconds(10), "RetentionWorker did not delete old data on the subsequent timer tick.");
+
+            await using (var verifyScope = _fixture.Factory.Services.CreateAsyncScope())
+            {
+                var db = verifyScope.ServiceProvider.GetRequiredService<HookRelayDbContext>();
+                (await db.Deliveries.Select(d => d.Id).ToListAsync()).ShouldBe([freshDeliveryId]);
+                (await db.Events.Select(e => e.Id).ToListAsync()).ShouldBe([freshEventId]);
+                (await db.DeliveryAttempts.Select(a => a.DeliveryId).ToListAsync()).ShouldBe([freshDeliveryId]);
+            }
+        }
+        finally
+        {
+            await host.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<Task<bool>> predicate, TimeSpan timeout, string failureMessage)
+    {
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            if (await predicate())
+            {
+                return;
+            }
+
+            await Task.Delay(25);
+        }
+
+        throw new TimeoutException(failureMessage);
+    }
+
+    private sealed class TimerTrackingTimeProvider(FakeTimeProvider inner, TimeSpan targetPeriod) : TimeProvider
+    {
+        public TaskCompletionSource PeriodicTimerCreated { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
+
+        public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
+
+        public override long TimestampFrequency => inner.TimestampFrequency;
+
+        public override long GetTimestamp() => inner.GetTimestamp();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = inner.CreateTimer(callback, state, dueTime, period);
+            if (period == targetPeriod)
+            {
+                PeriodicTimerCreated.TrySetResult();
+            }
+
+            return timer;
+        }
+    }
+
+    private sealed class ControlledOpenFailureInterceptor : DbConnectionInterceptor
+    {
+        private int _remainingFailures;
+
+        public TaskCompletionSource FailureTriggered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void ArmFailures(int count) => Interlocked.Exchange(ref _remainingFailures, count);
+
+        public override ValueTask<InterceptionResult> ConnectionOpeningAsync(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Decrement(ref _remainingFailures) >= 0)
+            {
+                FailureTriggered.TrySetResult();
+                throw new InvalidOperationException("Simulated transient retention DB failure.");
+            }
+
+            Interlocked.CompareExchange(ref _remainingFailures, 0, -1);
+            return base.ConnectionOpeningAsync(connection, eventData, result, cancellationToken);
+        }
     }
 }
 

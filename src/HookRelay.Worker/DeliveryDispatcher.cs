@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using HookRelay.Core.Options;
 using HookRelay.Infrastructure.Deliveries;
@@ -407,6 +408,9 @@ public sealed partial class DeliveryDispatcher
         var startTick = _timeProvider.GetTimestamp();
         DeliveryAttemptResult attemptResult;
 
+        // Keep the "deliver" span active through result persistence so dead-letter, circuit-open, and lease-lost logs carry TraceId.
+        using var deliveryActivity = HookRelayTelemetry.StartDeliveryActivity(delivery.Traceparent, delivery.AttemptCount);
+
         try
         {
             await using var sendScope = _scopeFactory.CreateAsyncScope();
@@ -436,6 +440,8 @@ public sealed partial class DeliveryDispatcher
                 attemptResult.Outcome,
                 attemptResult.StatusCode,
                 attemptResult.DurationMs);
+            deliveryActivity?.SetTag("hookrelay.delivery.outcome", HookRelayTelemetry.FormatOutcome(attemptResult.Outcome));
+            deliveryActivity?.SetStatus(ActivityStatusCode.Error, attemptResult.Error);
         }
         finally
         {

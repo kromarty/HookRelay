@@ -294,4 +294,66 @@ public sealed class SampleReceiverTests
             elapsed.ShouldBeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(80));
         }
     }
+
+    [Fact]
+    public async Task Webhook_FixedDelayMilliseconds_DelaysBeforeReturning200()
+    {
+        var fakeTime = new FakeTimeProvider(new DateTimeOffset(2026, 12, 7, 12, 0, 0, TimeSpan.Zero));
+        var trackingTime = new DelayTrackingTimeProvider(fakeTime, TimeSpan.FromMilliseconds(500));
+        var (app, client, _, _) = await StartReceiverAsync(
+            new Dictionary<string, string?>
+            {
+                ["SampleReceiver:SigningSecret"] = "",
+                ["SampleReceiver:AllowUnsigned"] = "true",
+                ["SampleReceiver:FailureRate"] = "0.0",
+                ["SampleReceiver:TimeoutRate"] = "0.0",
+                ["SampleReceiver:FixedDelayMilliseconds"] = "500"
+            },
+            timeProvider: trackingTime);
+
+        await using (app)
+        using (client)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/webhook")
+            {
+                Content = new StringContent("""{"ping":1}""", Encoding.UTF8, "application/json")
+            };
+
+            var responseTask = client.SendAsync(request);
+
+            await trackingTime.DelayStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            fakeTime.Advance(TimeSpan.FromMilliseconds(499));
+            await Task.Delay(50);
+            responseTask.IsCompleted.ShouldBeFalse();
+
+            fakeTime.Advance(TimeSpan.FromMilliseconds(1));
+            using var response = await responseTask.WaitAsync(TimeSpan.FromSeconds(5));
+            response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        }
+    }
+
+    private sealed class DelayTrackingTimeProvider(FakeTimeProvider inner, TimeSpan targetDelay) : TimeProvider
+    {
+        public TaskCompletionSource DelayStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
+
+        public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
+
+        public override long TimestampFrequency => inner.TimestampFrequency;
+
+        public override long GetTimestamp() => inner.GetTimestamp();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = inner.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == targetDelay)
+            {
+                DelayStarted.TrySetResult();
+            }
+
+            return timer;
+        }
+    }
 }

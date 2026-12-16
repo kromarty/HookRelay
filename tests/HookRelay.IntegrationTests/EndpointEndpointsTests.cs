@@ -97,6 +97,35 @@ public sealed class EndpointEndpointsTests : IAsyncLifetime
         protector.Unprotect(storedProtected).ShouldBe(created.Secret);
     }
 
+    [Fact]
+    public async Task CreateEndpoint_WithoutMaxConcurrency_DefaultsToEight()
+    {
+        using var client = _fixture.Factory.CreateClient();
+        var tenant = await TestApiHelpers.CreateTenantAsync(client);
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/endpoints")
+        {
+            Content = new StringContent(
+                """{"url":"https://example.com/hooks/default","eventTypes":["order.created"]}""",
+                Encoding.UTF8,
+                "application/json")
+        };
+        using var createResp = await client.SendAsync(request);
+
+        createResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+        var created = await createResp.Content.ReadFromJsonAsync<CreateEndpointResponse>();
+        created.ShouldNotBeNull();
+        created.MaxConcurrency.ShouldBe(8);
+        created.Status.ShouldBe("active");
+
+        using var getResp = await client.GetAsync(new Uri($"/v1/endpoints/{created.Id}", UriKind.Relative));
+        getResp.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var fetched = await getResp.Content.ReadFromJsonAsync<EndpointDetailsResponse>();
+        fetched.ShouldNotBeNull();
+        fetched.MaxConcurrency.ShouldBe(8);
+    }
+
     [Theory]
     [InlineData("http://example.com/hooks")]
     [InlineData("ftp://example.com/hooks")]

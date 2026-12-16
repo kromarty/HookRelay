@@ -86,12 +86,24 @@ dotnet restore
 dotnet build -c Release
 dotnet test -c Release
 
-# 4. Run API and Worker locally (two terminals)
+# 4. Run API (http://localhost:5281) and Worker locally (two terminals).
+#    Set Delivery__AllowHttp and Delivery__AllowPrivateNetworks on BOTH processes when delivering to local SampleReceiver:
+$env:Delivery__AllowHttp = "true"
+$env:Delivery__AllowPrivateNetworks = "true"
 dotnet run --project src/HookRelay.Api
+
+# Terminal 2:
+$env:Delivery__AllowHttp = "true"
+$env:Delivery__AllowPrivateNetworks = "true"
 dotnet run --project src/HookRelay.Worker
+
+# 5. Optional: run local SampleReceiver (listens on http://localhost:5207/webhook and /health; requires endpoint SigningSecret or AllowUnsigned=true):
+dotnet run --project tools/HookRelay.SampleReceiver -- --SampleReceiver:SigningSecret="whsec_..."
+# or unsigned mode for quick local smoke tests:
+dotnet run --project tools/HookRelay.SampleReceiver -- --SampleReceiver:AllowUnsigned=true
 ```
 
-In Development, interactive API documentation is available at `GET /scalar` (alongside `/openapi/v1.json`), and manual request flows are included in [`requests.http`](requests.http).
+In Development, the API listens on `http://localhost:5281` by default, interactive OpenAPI documentation is available at `http://localhost:5281/scalar` (alongside `/openapi/v1.json`), local `SampleReceiver` listens on `http://localhost:5207/webhook` (`/health`), and manual request flows are included in [`requests.http`](requests.http).
 
 ## Delivery Guarantees & Trade-offs
 
@@ -160,7 +172,7 @@ HookRelay.slnx
 ├── tests/
 │   ├── HookRelay.UnitTests/       # Fast deterministic unit tests (FakeTimeProvider, Shouldly)
 │   └── HookRelay.IntegrationTests/# Real PostgreSQL 17 (Testcontainers) + WebApplicationFactory tests
-├── loadtests/                     # k6 scripts (ingest.js, e2e.js), compose overrides, run.ps1
+├── loadtests/                     # k6 scripts (ingest.js, e2e.js, drain.js), compose overrides, run.ps1
 ├── deploy/                        # Dockerfiles, Grafana provisioning & dashboard, demo.ps1, smoke.ps1
 └── docs/                          # Specifications, API contract, architecture, performance report, ADRs (Russian)
 ```

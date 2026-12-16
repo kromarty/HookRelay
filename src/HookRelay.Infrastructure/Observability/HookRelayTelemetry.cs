@@ -21,6 +21,27 @@ public static class HookRelayTelemetry
     public static readonly Meter Meter = new(MeterName);
     public static readonly ActivitySource ActivitySource = new(ActivitySourceName);
 
+    public static Activity? StartDeliveryActivity(string? traceparent, int attemptCount)
+    {
+        Activity? activity;
+        if (!string.IsNullOrWhiteSpace(traceparent) &&
+            ActivityContext.TryParse(traceparent, null, out var parentContext))
+        {
+            activity = ActivitySource.StartActivity(
+                "deliver",
+                ActivityKind.Internal,
+                parentContext,
+                links: [new ActivityLink(parentContext)]);
+        }
+        else
+        {
+            activity = ActivitySource.StartActivity("deliver", ActivityKind.Internal);
+        }
+
+        activity?.SetTag("hookrelay.delivery.attempt", attemptCount);
+        return activity;
+    }
+
     private static readonly Counter<long> _eventsIngestedCounter = Meter.CreateCounter<long>(
         "hookrelay.events.ingested",
         unit: "{events}",

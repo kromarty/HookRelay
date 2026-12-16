@@ -100,6 +100,34 @@ public sealed class OptionsValidationTests
 
         isValid.ShouldBeTrue();
         results.ShouldBeEmpty();
+        options.HeartbeatIntervalSeconds.ShouldBe(10);
+        options.ClaimPollIntervalMilliseconds.ShouldBe(500);
+        options.DatabaseReadyRetrySeconds.ShouldBe(2);
+        options.ProbePollIntervalMilliseconds.ShouldBe(5000);
+        options.ShutdownDrainTimeoutSeconds.ShouldBe(30);
+        options.QueueMetricsIntervalSeconds.ShouldBe(10);
+        options.HealthUrl.ShouldBeNull();
+    }
+
+    [Fact]
+    public void DatabaseOptions_DefaultValues_KeepAutoMigrateDisabled()
+    {
+        var options = new DatabaseOptions
+        {
+            ConnectionString = "Host=localhost;Database=hookrelay"
+        };
+        var results = new List<ValidationResult>();
+
+        var isValid = Validator.TryValidateObject(
+            options,
+            new ValidationContext(options),
+            results,
+            validateAllProperties: true);
+
+        isValid.ShouldBeTrue();
+        results.ShouldBeEmpty();
+        options.AutoMigrate.ShouldBeFalse();
+        options.HealthCheckTimeoutSeconds.ShouldBe(3);
     }
 
     [Theory]
@@ -213,6 +241,17 @@ public sealed class OptionsValidationTests
 
         isValid.ShouldBeTrue();
         results.ShouldBeEmpty();
+        options.RequestTimeoutSeconds.ShouldBe(10);
+        options.MaxAttempts.ShouldBe(8);
+        options.BackoffBaseSeconds.ShouldBe(5.0);
+        options.BackoffFactor.ShouldBe(3.0);
+        options.BackoffCapSeconds.ShouldBe(3600.0);
+        options.BackoffJitter.ShouldBe(0.2);
+        options.LeaseSeconds.ShouldBe(60);
+        options.ClaimBatchSize.ShouldBe(50);
+        options.SenderConcurrency.ShouldBe(32);
+        options.ResponseSnippetBytes.ShouldBe(1024);
+        options.MaxPayloadBytes.ShouldBe(262_144);
         options.AllowHttp.ShouldBeFalse();
         options.AllowPrivateNetworks.ShouldBeFalse();
         options.MaxBulkReplayCount.ShouldBe(1000);

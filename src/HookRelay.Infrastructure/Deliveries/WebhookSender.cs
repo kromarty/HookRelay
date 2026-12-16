@@ -50,23 +50,22 @@ public sealed partial class WebhookSender
 
         var startedAt = _timeProvider.GetUtcNow();
 
-        Activity? deliveryActivity;
-        if (!string.IsNullOrWhiteSpace(delivery.Traceparent) &&
-            ActivityContext.TryParse(delivery.Traceparent, null, out var parentContext))
+        var existingActivity = Activity.Current;
+        var ownsActivity = existingActivity is not
         {
-            deliveryActivity = HookRelayTelemetry.ActivitySource.StartActivity(
-                "deliver",
-                ActivityKind.Internal,
-                parentContext,
-                links: [new ActivityLink(parentContext)]);
-        }
-        else
-        {
-            deliveryActivity = HookRelayTelemetry.ActivitySource.StartActivity("deliver", ActivityKind.Internal);
-        }
+            Source.Name: HookRelayTelemetry.ActivitySourceName,
+            OperationName: "deliver"
+        };
 
-        using var activityScope = deliveryActivity;
-        deliveryActivity?.SetTag("hookrelay.delivery.attempt", delivery.AttemptCount);
+        var deliveryActivity = ownsActivity
+            ? HookRelayTelemetry.StartDeliveryActivity(delivery.Traceparent, delivery.AttemptCount)
+            : existingActivity;
+
+        using var activityScope = ownsActivity ? deliveryActivity : null;
+        if (!ownsActivity)
+        {
+            deliveryActivity?.SetTag("hookrelay.delivery.attempt", delivery.AttemptCount);
+        }
 
         if (delivery.PreparationError is not null || delivery.SigningSecrets.Count == 0)
         {

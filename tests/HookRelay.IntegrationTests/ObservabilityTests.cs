@@ -5,6 +5,8 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using HookRelay.Api.Contracts;
 using HookRelay.Core.Delivery;
 using HookRelay.Core.Entities;
@@ -781,8 +783,8 @@ public sealed class ObservabilityTests : IAsyncLifetime
             observedSignature = ctx.Request.Headers[HookRelayHeaders.Signature].FirstOrDefault();
             if (Interlocked.Increment(ref attempts) == 1)
             {
-                ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
-                await ctx.Response.WriteAsync("err", ctx.RequestAborted);
+                // Abort the connection so WebhookSender emits a HookRelay.* network-error warning log inside the deliver span.
+                ctx.Abort();
                 return;
             }
 
@@ -822,7 +824,14 @@ public sealed class ObservabilityTests : IAsyncLifetime
         epResp.StatusCode.ShouldBe(HttpStatusCode.Created);
         var endpoint = (await epResp.Content.ReadFromJsonAsync<CreateEndpointResponse>())!;
 
-        using var evResp = await SendIngestAsync(client, "sec.audit", """{"item":"ok"}""", null);
+        const string incomingTraceId = "6c9e4f2a1b3d4e5f60718293a4b5c6d7";
+        const string traceparent = $"00-{incomingTraceId}-00f067aa0ba902b7-01";
+        using var evReq = new HttpRequestMessage(HttpMethod.Post, "/v1/events")
+        {
+            Content = new StringContent("""{"eventType":"sec.audit","payload":{"item":"ok"}}""", Encoding.UTF8, "application/json")
+        };
+        evReq.Headers.Add("traceparent", traceparent);
+        using var evResp = await client.SendAsync(evReq);
         evResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
         var ingested = (await evResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
 
@@ -849,7 +858,9 @@ public sealed class ObservabilityTests : IAsyncLifetime
 
         observedSignature.ShouldNotBeNullOrWhiteSpace();
 
-        var allLogs = _fixture.Factory.LogSink.Entries.Concat(workerLogSink.Entries).ToArray();
+        var apiLogs = _fixture.Factory.LogSink.Entries.ToArray();
+        var workerLogs = workerLogSink.Entries.ToArray();
+        var allLogs = apiLogs.Concat(workerLogs).ToArray();
         allLogs.ShouldNotBeEmpty();
 
         foreach (var entry in allLogs)
@@ -863,7 +874,211 @@ public sealed class ObservabilityTests : IAsyncLifetime
             entry.ShouldNotContain(observedSignature);
             entry.ShouldNotContain("v1=");
         }
+
+        // Verify HookRelay.* logs from both Api and Worker emit non-empty TraceId & SpanId matching incomingTraceId.
+        var apiHookRelayTraces = ExtractHookRelayLogTraceContexts(apiLogs);
+        apiHookRelayTraces.ShouldContain(t => t.TraceId == incomingTraceId && IsValidHex(t.SpanId, 16));
+
+        var workerHookRelayTraces = ExtractHookRelayLogTraceContexts(workerLogs);
+        workerHookRelayTraces.ShouldContain(t => t.TraceId == incomingTraceId && IsValidHex(t.SpanId, 16));
     }
+
+    [Fact]
+    public async Task SerilogEnricher_DeadLetterAndCircuitOpenLogs_EmitEventTraceContext()
+    {
+        await using var receiver = await StartTestServerAsync(async ctx =>
+        {
+            ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
+            await ctx.Response.WriteAsync("always failing", ctx.RequestAborted);
+        });
+
+        using var apiFactory = CreateLocalDeliveryApiFactory();
+        using var client = apiFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Trace ResultWriter Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(receiver.Uri.ToString(), "Fail EP", ["dlq.*"], 8, true));
+        epResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        const string incomingTraceId = "7a8b9c0d1e2f3a4b5c6d7e8f90123456";
+        const string traceparent = $"00-{incomingTraceId}-1122334455667788-01";
+        using var evReq = new HttpRequestMessage(HttpMethod.Post, "/v1/events")
+        {
+            Content = new StringContent("""{"eventType":"dlq.trace","payload":{"ok":false}}""", Encoding.UTF8, "application/json")
+        };
+        evReq.Headers.Add("traceparent", traceparent);
+        using var evResp = await client.SendAsync(evReq);
+        evResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var ingested = (await evResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+
+        var workerLogSink = new TestLogSink();
+        using var workerHost = BuildWorkerHost(
+            new Dictionary<string, string?>
+            {
+                ["Delivery:MaxAttempts"] = "1",
+                ["Circuit:FailureThreshold"] = "1"
+            },
+            workerLogSink);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await workerHost.StartAsync(cts.Token);
+
+        await WaitUntilAsync(async () =>
+        {
+            using var resp = await client.GetAsync(new Uri($"/v1/deliveries?eventId={ingested.EventId}", UriKind.Relative));
+            var page = await resp.Content.ReadFromJsonAsync<PagedResponse<DeliverySummaryResponse>>();
+            return page?.Items.SingleOrDefault()?.Status == "failed";
+        }, TimeSpan.FromSeconds(15), "Delivery did not transition to failed.");
+
+        await workerHost.StopAsync(CancellationToken.None);
+
+        var resultWriterTraces = ExtractHookRelayLogTraceContexts(
+            workerLogSink.Entries,
+            requiredSourceContext: "HookRelay.Infrastructure.Deliveries.DeliveryResultWriter");
+        resultWriterTraces.Count.ShouldBeGreaterThanOrEqualTo(2);
+        resultWriterTraces.ShouldAllBe(t => t.TraceId == incomingTraceId && IsValidHex(t.SpanId, 16));
+
+        var deadLetterTraces = ExtractHookRelayLogTraceContexts(
+            workerLogSink.Entries.Where(e => e.Contains("moved to failed", StringComparison.Ordinal)),
+            requiredSourceContext: "HookRelay.Infrastructure.Deliveries.DeliveryResultWriter");
+        deadLetterTraces.ShouldHaveSingleItem();
+
+        var circuitOpenTraces = ExtractHookRelayLogTraceContexts(
+            workerLogSink.Entries.Where(e => e.Contains("Circuit opened for endpoint", StringComparison.Ordinal)),
+            requiredSourceContext: "HookRelay.Infrastructure.Deliveries.DeliveryResultWriter");
+        circuitOpenTraces.ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task SerilogEnricher_LeaseLostLog_EmitsEventTraceContext()
+    {
+        var requestArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var receiver = await StartTestServerAsync(async ctx =>
+        {
+            requestArrived.TrySetResult();
+            await allowResponse.Task.WaitAsync(ctx.RequestAborted);
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            await ctx.Response.WriteAsync("ok", ctx.RequestAborted);
+        });
+
+        using var apiFactory = CreateLocalDeliveryApiFactory();
+        using var client = apiFactory.CreateClient();
+
+        var tenant = await TestApiHelpers.CreateTenantAsync(client, "Trace LeaseLost Tenant");
+        client.AuthorizeWithBearer(tenant.ApiKey.Secret);
+
+        using var epResp = await client.PostAsJsonAsync(
+            "/v1/endpoints",
+            new CreateEndpointRequest(receiver.Uri.ToString(), "LeaseLost EP", ["lease.*"], 8, true));
+        epResp.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        const string incomingTraceId = "8b9c0d1e2f3a4b5c6d7e8f9012345678";
+        const string traceparent = $"00-{incomingTraceId}-2233445566778899-01";
+        using var evReq = new HttpRequestMessage(HttpMethod.Post, "/v1/events")
+        {
+            Content = new StringContent("""{"eventType":"lease.trace","payload":{"ok":true}}""", Encoding.UTF8, "application/json")
+        };
+        evReq.Headers.Add("traceparent", traceparent);
+        using var evResp = await client.SendAsync(evReq);
+        evResp.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var ingested = (await evResp.Content.ReadFromJsonAsync<IngestEventResponse>())!;
+
+        var workerLogSink = new TestLogSink();
+        using var workerHost = BuildWorkerHost(logSink: workerLogSink);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await workerHost.StartAsync(cts.Token);
+
+        try
+        {
+            await requestArrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            await using (var conn = new NpgsqlConnection(_fixture.ConnectionString))
+            {
+                await conn.OpenAsync();
+                await using var stealCmd = new NpgsqlCommand(
+                    """
+                    UPDATE deliveries
+                    SET locked_by = 'stealing-worker',
+                        attempt_count = attempt_count + 1,
+                        locked_until = now() + interval '5 minutes'
+                    WHERE event_id = @eventId
+                      AND status = 'in_flight';
+                    """,
+                    conn);
+                stealCmd.Parameters.AddWithValue("eventId", ingested.EventId);
+                (await stealCmd.ExecuteNonQueryAsync()).ShouldBe(1);
+            }
+
+            allowResponse.SetResult();
+
+            await WaitUntilAsync(
+                () => Task.FromResult(workerLogSink.Entries.Any(e => e.Contains("Lost lease for delivery", StringComparison.Ordinal))),
+                TimeSpan.FromSeconds(10),
+                "Worker did not log Lost lease for delivery.");
+        }
+        finally
+        {
+            allowResponse.TrySetResult();
+            await workerHost.StopAsync(CancellationToken.None);
+        }
+
+        var leaseLostTraces = ExtractHookRelayLogTraceContexts(
+            workerLogSink.Entries.Where(e => e.Contains("Lost lease for delivery", StringComparison.Ordinal)),
+            requiredSourceContext: "HookRelay.Infrastructure.Deliveries.DeliveryResultWriter");
+        var trace = leaseLostTraces.ShouldHaveSingleItem();
+        trace.TraceId.ShouldBe(incomingTraceId);
+        IsValidHex(trace.SpanId, 16).ShouldBeTrue();
+    }
+
+    private static List<(string SourceContext, string? TraceId, string? SpanId)> ExtractHookRelayLogTraceContexts(
+        IEnumerable<string> entries,
+        string? requiredSourceContext = null)
+    {
+        var result = new List<(string SourceContext, string? TraceId, string? SpanId)>();
+        foreach (var entry in entries)
+        {
+            var jsonStart = entry.LastIndexOf(" | {", StringComparison.Ordinal);
+            if (jsonStart < 0)
+            {
+                continue;
+            }
+
+            var jsonPart = entry[(jsonStart + 3)..];
+            using var doc = JsonDocument.Parse(jsonPart);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("SourceContext", out var sourceProp))
+            {
+                continue;
+            }
+
+            var sourceContext = sourceProp.GetString() ?? string.Empty;
+            if (!sourceContext.StartsWith("HookRelay.", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (requiredSourceContext is not null && !string.Equals(sourceContext, requiredSourceContext, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var traceId = root.TryGetProperty("TraceId", out var traceProp) ? traceProp.GetString() : null;
+            var spanId = root.TryGetProperty("SpanId", out var spanProp) ? spanProp.GetString() : null;
+            result.Add((sourceContext, traceId, spanId));
+        }
+
+        return result;
+    }
+
+    private static bool IsValidHex(string? value, int expectedLength) =>
+        value is not null
+        && value.Length == expectedLength
+        && Regex.IsMatch(value, "^[0-9a-f]+$")
+        && value.Any(c => c != '0');
 
     private static Task<HttpResponseMessage> SendIngestAsync(
         HttpClient client,
